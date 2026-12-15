@@ -1,0 +1,267 @@
+// xcheck: the cross-check and timing driver for azurite.
+//
+//     xcheck FUNCTION FILE            > results
+//     xcheck FUNCTION FILE REPEAT
+//
+// FILE holds arguments as raw IEEE 754 doubles, 8 bytes each, little-endian:
+// one per call for a one-argument function, two for `pow`, `atan2`, `hypot`
+// and the like (`ldexp` takes its second as a whole number), three for
+// `beta_inc`. In the first form the result of every call is written to
+// standard output in the same binary form (`lgamma_sign` and `ilogb` write
+// the integer converted to a double), for a script to compare with another
+// implementation bit for bit; `_crosscheck/azurite/xcheck.py` does that
+// against Python's `math`.
+//
+// In the second form the arguments are decoded once, the function is called
+// on all of them REPEAT times, and only a checksum is printed: time it with
+// `time` and subtract the same run of the function `nop`.
+//
+// Exit status: 0, 1 if FILE cannot be read, 2 for a usage error or an
+// unknown function.
+
+use std::Option
+
+fn func_id(name: &[u8]) -> i32 {
+    if std::bytes_eq_str(name, "nop") { return 0 }
+    if std::bytes_eq_str(name, "exp") { return 1 }
+    if std::bytes_eq_str(name, "expm1") { return 2 }
+    if std::bytes_eq_str(name, "exp2") { return 3 }
+    if std::bytes_eq_str(name, "ln") { return 4 }
+    if std::bytes_eq_str(name, "ln1p") { return 5 }
+    if std::bytes_eq_str(name, "log2") { return 6 }
+    if std::bytes_eq_str(name, "log10") { return 7 }
+    if std::bytes_eq_str(name, "cbrt") { return 8 }
+    if std::bytes_eq_str(name, "sin") { return 9 }
+    if std::bytes_eq_str(name, "cos") { return 10 }
+    if std::bytes_eq_str(name, "tan") { return 11 }
+    if std::bytes_eq_str(name, "asin") { return 12 }
+    if std::bytes_eq_str(name, "acos") { return 13 }
+    if std::bytes_eq_str(name, "atan") { return 14 }
+    if std::bytes_eq_str(name, "sinh") { return 15 }
+    if std::bytes_eq_str(name, "cosh") { return 16 }
+    if std::bytes_eq_str(name, "tanh") { return 17 }
+    if std::bytes_eq_str(name, "asinh") { return 18 }
+    if std::bytes_eq_str(name, "acosh") { return 19 }
+    if std::bytes_eq_str(name, "atanh") { return 20 }
+    if std::bytes_eq_str(name, "erf") { return 21 }
+    if std::bytes_eq_str(name, "erfc") { return 22 }
+    if std::bytes_eq_str(name, "gamma") { return 23 }
+    if std::bytes_eq_str(name, "lgamma") { return 24 }
+    if std::bytes_eq_str(name, "floor") { return 25 }
+    if std::bytes_eq_str(name, "ceil") { return 26 }
+    if std::bytes_eq_str(name, "trunc") { return 27 }
+    if std::bytes_eq_str(name, "round") { return 28 }
+    if std::bytes_eq_str(name, "round_even") { return 29 }
+    if std::bytes_eq_str(name, "fract") { return 30 }
+    if std::bytes_eq_str(name, "normal_cdf") { return 31 }
+    if std::bytes_eq_str(name, "normal_inv_cdf") { return 32 }
+    if std::bytes_eq_str(name, "sqrt") { return 33 }
+    if std::bytes_eq_str(name, "bits") { return 34 }
+    if std::bytes_eq_str(name, "frexp_m") { return 35 }
+    if std::bytes_eq_str(name, "ilogb") { return 36 }
+    if std::bytes_eq_str(name, "next_up") { return 37 }
+    if std::bytes_eq_str(name, "lgamma_sign") { return 38 }
+    if std::bytes_eq_str(name, "ulp") { return 39 }
+    if std::bytes_eq_str(name, "normal_pdf") { return 40 }
+    if std::bytes_eq_str(name, "pow") { return 100 }
+    if std::bytes_eq_str(name, "atan2") { return 101 }
+    if std::bytes_eq_str(name, "hypot") { return 102 }
+    if std::bytes_eq_str(name, "fmod") { return 103 }
+    if std::bytes_eq_str(name, "remainder") { return 104 }
+    if std::bytes_eq_str(name, "copysign") { return 105 }
+    if std::bytes_eq_str(name, "next_after") { return 106 }
+    if std::bytes_eq_str(name, "ldexp") { return 107 }
+    if std::bytes_eq_str(name, "beta") { return 108 }
+    if std::bytes_eq_str(name, "gamma_p") { return 109 }
+    if std::bytes_eq_str(name, "gamma_q") { return 110 }
+    if std::bytes_eq_str(name, "student_t_cdf") { return 111 }
+    if std::bytes_eq_str(name, "chi_squared_cdf") { return 112 }
+    if std::bytes_eq_str(name, "chi_squared_sf") { return 113 }
+    if std::bytes_eq_str(name, "nop2") { return 114 }
+    if std::bytes_eq_str(name, "student_t_two_tailed") { return 115 }
+    if std::bytes_eq_str(name, "beta_inc") { return 200 }
+    return -1
+}
+
+fn call1(id: i32, x: f64) -> f64 {
+    if id == 0 { return x }
+    if id == 1 { return azurite::exp(x) }
+    if id == 2 { return azurite::expm1(x) }
+    if id == 3 { return azurite::exp2(x) }
+    if id == 4 { return azurite::ln(x) }
+    if id == 5 { return azurite::ln1p(x) }
+    if id == 6 { return azurite::log2(x) }
+    if id == 7 { return azurite::log10(x) }
+    if id == 8 { return azurite::cbrt(x) }
+    if id == 9 { return azurite::sin(x) }
+    if id == 10 { return azurite::cos(x) }
+    if id == 11 { return azurite::tan(x) }
+    if id == 12 { return azurite::asin(x) }
+    if id == 13 { return azurite::acos(x) }
+    if id == 14 { return azurite::atan(x) }
+    if id == 15 { return azurite::sinh(x) }
+    if id == 16 { return azurite::cosh(x) }
+    if id == 17 { return azurite::tanh(x) }
+    if id == 18 { return azurite::asinh(x) }
+    if id == 19 { return azurite::acosh(x) }
+    if id == 20 { return azurite::atanh(x) }
+    if id == 21 { return azurite::erf(x) }
+    if id == 22 { return azurite::erfc(x) }
+    if id == 23 { return azurite::gamma(x) }
+    if id == 24 { return azurite::lgamma(x) }
+    if id == 25 { return azurite::floor(x) }
+    if id == 26 { return azurite::ceil(x) }
+    if id == 27 { return azurite::trunc(x) }
+    if id == 28 { return azurite::round(x) }
+    if id == 29 { return azurite::round_even(x) }
+    if id == 30 { return azurite::fract(x) }
+    if id == 31 { return azurite::normal_cdf(x) }
+    if id == 32 { return azurite::normal_inv_cdf(x) }
+    if id == 33 { return azurite::sqrt(x) }
+    if id == 34 { return azurite::from_bits(azurite::to_bits(x)) }
+    if id == 35 {
+        let f = azurite::frexp(x)
+        return f.mantissa
+    }
+    if id == 36 {
+        match azurite::ilogb(x) {
+            Some(e) => { return e as f64 }
+            None => { return 0.0 }
+        }
+    }
+    if id == 37 { return azurite::next_up(x) }
+    if id == 38 {
+        let r = azurite::lgamma_r(x)
+        return r.sign as f64
+    }
+    if id == 39 { return azurite::ulp(x) }
+    return azurite::normal_pdf(x)
+}
+
+fn call2(id: i32, x: f64, y: f64) -> f64 {
+    if id == 100 { return azurite::pow(x, y) }
+    if id == 101 { return azurite::atan2(x, y) }
+    if id == 102 { return azurite::hypot(x, y) }
+    if id == 103 { return azurite::fmod(x, y) }
+    if id == 104 { return azurite::remainder(x, y) }
+    if id == 105 { return azurite::copysign(x, y) }
+    if id == 106 { return azurite::next_after(x, y) }
+    if id == 107 { return azurite::ldexp(x, y as i32) }
+    if id == 108 { return azurite::beta(x, y) }
+    if id == 109 { return azurite::gamma_p(x, y) }
+    if id == 110 { return azurite::gamma_q(x, y) }
+    if id == 111 { return azurite::student_t_cdf(x, y) }
+    if id == 112 { return azurite::chi_squared_cdf(x, y) }
+    if id == 113 { return azurite::chi_squared_sf(x, y) }
+    if id == 115 { return azurite::student_t_two_tailed(x, y) }
+    return x
+}
+
+fn put_bits(out: &mut bytes, x: f64) {
+    var b = azurite::to_bits(x)
+    for i in 0..8 {
+        push(out, (b & 255) as u8)
+        b = b >> 8
+    }
+}
+
+fn main() -> i32 {
+    if args::count() != 3 && args::count() != 4 {
+        let w = fs::write_str(2, "usage: xcheck FUNCTION FILE [REPEAT]\n")
+        return 2
+    }
+    var name: bytes = seq_new()
+    let g1 = args::get(1, &mut name)
+    let id = func_id(&name)
+    if id < 0 {
+        let w = fs::write_str(2, "xcheck: unknown function\n")
+        return 2
+    }
+    var path: bytes = seq_new()
+    let g2 = args::get(2, &mut path)
+    var repeat: i64 = 0
+    if args::count() == 4 {
+        var rb: bytes = seq_new()
+        let g3 = args::get(3, &mut rb)
+        match std::parse_nonnegative_i64(&rb) {
+            Some(n) => { repeat = n }
+            None => {
+                let w = fs::write_str(2, "xcheck: REPEAT must be a number\n")
+                return 2
+            }
+        }
+    }
+    var xs: [f64] = seq_new()
+    match fs::read_all_bytes(&path) {
+        Ok(data) => {
+            let n = len(data) / 8
+            for i in 0..n {
+                var b: i64 = 0
+                var k = 7
+                while k >= 0 {
+                    b = (b << 8) | (data[i * 8 + k] as i64)
+                    k = k - 1
+                }
+                push(xs, azurite::from_bits(b))
+            }
+        }
+        Err(e) => {
+            let w = fs::write_str(2, "xcheck: cannot read the file\n")
+            return 1
+        }
+    }
+    var arity = 1
+    if id >= 200 {
+        arity = 3
+    } else if id >= 100 {
+        arity = 2
+    }
+    let calls = len(xs) / arity
+    if repeat > 0 {
+        var sum = 0.0
+        var rep: i64 = 0
+        while rep < repeat {
+            if arity == 1 {
+                for i in 0..calls {
+                    let v = call1(id, xs[i])
+                    if v == v {
+                        sum = sum + v
+                    }
+                }
+            } else if arity == 2 {
+                for i in 0..calls {
+                    let v = call2(id, xs[2 * i], xs[2 * i + 1])
+                    if v == v {
+                        sum = sum + v
+                    }
+                }
+            } else {
+                for i in 0..calls {
+                    let v = azurite::beta_inc(xs[3 * i], xs[3 * i + 1], xs[3 * i + 2])
+                    if v == v {
+                        sum = sum + v
+                    }
+                }
+            }
+            rep = rep + 1
+        }
+        print(sum)
+        return 0
+    }
+    var out: bytes = seq_new()
+    for i in 0..calls {
+        if arity == 1 {
+            put_bits(&mut out, call1(id, xs[i]))
+        } else if arity == 2 {
+            put_bits(&mut out, call2(id, xs[2 * i], xs[2 * i + 1]))
+        } else {
+            put_bits(&mut out, azurite::beta_inc(xs[3 * i], xs[3 * i + 1], xs[3 * i + 2]))
+        }
+        if len(out) >= 1048576 {
+            let w = fs::write_all(1, &out)
+            out = seq_new()
+        }
+    }
+    let w = fs::write_all(1, &out)
+    return 0
+}

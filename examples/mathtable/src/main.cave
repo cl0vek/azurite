@@ -1,0 +1,118 @@
+// mathtable: a table of elementary and special functions.
+//
+//     mathtable                 x from 0 to 2 in 8 steps
+//     mathtable FROM TO STEPS   x from FROM to TO in STEPS equal steps
+//
+// Each row gives x and sin, cos, tan, exp, ln, sqrt, cbrt, gamma, erf and the
+// standard normal CDF at x, with 9 decimals (`nan`, `inf` and `-inf` where the
+// function is undefined or infinite there; values of a million or more, or
+// below 0.0001, in the shortest exact form instead).
+//
+// Exit status: 0, or 2 for a usage error (a bound that is not a number,
+// STEPS outside 1..10000).
+
+use std::Option
+use std::append_str
+use std::append_f64_fixed
+
+fn arg_f64(i: i32) -> Option<f64> {
+    var b: bytes = seq_new()
+    let g = args::get(i, &mut b)
+    return std::parse_f64(&b)
+}
+
+// A cell 16 wide, right-aligned: 9 decimals, or the shortest form for a
+// value too large or too small for that.
+fn cell(out: &mut bytes, v: f64) {
+    var t: bytes = seq_new()
+    let a = azurite::abs(v)
+    if a >= 1.0e6 || (a < 1.0e-4 && a > 0.0) {
+        std::append_f64(&mut t, v)
+    } else {
+        append_f64_fixed(&mut t, v, 9)
+    }
+    var pad = 16 - len(t)
+    if pad < 1 {
+        pad = 1
+    }
+    while pad > 0 {
+        push(out, ' ')
+        pad = pad - 1
+    }
+    std::append_bytes(out, &t)
+}
+
+fn head(out: &mut bytes, name: &str) {
+    var pad = 16 - len(name)
+    while pad > 0 {
+        push(out, ' ')
+        pad = pad - 1
+    }
+    append_str(out, name)
+}
+
+fn usage() -> i32 {
+    let w = fs::write_str(2, "usage: mathtable [FROM TO STEPS]\n")
+    return 2
+}
+
+fn main() -> i32 {
+    var lo = 0.0
+    var hi = 2.0
+    var steps = 8
+    if args::count() == 4 {
+        match arg_f64(1) {
+            Some(v) => { lo = v }
+            None => { return usage() }
+        }
+        match arg_f64(2) {
+            Some(v) => { hi = v }
+            None => { return usage() }
+        }
+        var sb: bytes = seq_new()
+        let g = args::get(3, &mut sb)
+        match std::parse_nonnegative_i64(&sb) {
+            Some(n) => {
+                if n < 1 || n > 10000 {
+                    return usage()
+                }
+                steps = n as i32
+            }
+            None => { return usage() }
+        }
+    } else if args::count() != 1 {
+        return usage()
+    }
+
+    var out: bytes = seq_new()
+    head(&mut out, "x")
+    head(&mut out, "sin")
+    head(&mut out, "cos")
+    head(&mut out, "tan")
+    head(&mut out, "exp")
+    head(&mut out, "ln")
+    head(&mut out, "sqrt")
+    head(&mut out, "cbrt")
+    head(&mut out, "gamma")
+    head(&mut out, "erf")
+    head(&mut out, "normal_cdf")
+    push(out, '\n')
+    for k in 0..(steps + 1) {
+        // exact at both ends, and at every whole number on an integer grid
+        let x = (lo * ((steps - k) as f64) + hi * (k as f64)) / (steps as f64)
+        cell(&mut out, x)
+        cell(&mut out, azurite::sin(x))
+        cell(&mut out, azurite::cos(x))
+        cell(&mut out, azurite::tan(x))
+        cell(&mut out, azurite::exp(x))
+        cell(&mut out, azurite::ln(x))
+        cell(&mut out, azurite::sqrt(x))
+        cell(&mut out, azurite::cbrt(x))
+        cell(&mut out, azurite::gamma(x))
+        cell(&mut out, azurite::erf(x))
+        cell(&mut out, azurite::normal_cdf(x))
+        push(out, '\n')
+    }
+    let w = fs::write_all(1, &out)
+    return 0
+}

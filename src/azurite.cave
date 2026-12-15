@@ -1,0 +1,4733 @@
+// Azurite — mathematics for `f64` in Cave.
+//
+// Cave's `std` gives `f64` the four operations, comparisons, `sqrt`, `fabs`,
+// `floor`, `ceil`, `trunc`, `round`, `fmin`, `fmax`, sorting and decimal
+// text. This module adds the rest, in four groups:
+//
+//   - Elementary functions: `exp`, `expm1`, `exp2`, `ln`, `ln1p`, `log2`,
+//     `log10`, `pow`, `cbrt`, `hypot`, `sin`, `cos`, `tan`, `asin`, `acos`,
+//     `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`;
+//     rounding and remainders (`round_even`, `fract`, `fmod`, `remainder`);
+//     the representation (`to_bits`, `from_bits`, `frexp`, `ldexp`,
+//     `next_after`, `copysign`, `sign_bit`, `is_nan`, ...); constants.
+//   - Special functions: `gamma`, `lgamma`, `erf`, `erfc`, `beta`, the
+//     regularized incomplete gamma and beta functions, and the normal,
+//     Student t and chi-squared distributions built on them.
+//   - Statistics over `&[f64]`: compensated sums, moments (also streaming,
+//     `Running`), quantiles, correlation, regression, histograms, moving
+//     averages, `summary`.
+//   - Numerics: polynomials, dense linear algebra (LU, QR), 2-D and 3-D
+//     vectors, and root finding and integration through a "reverse
+//     communication" interface (`Brent`, `Bisect`, `Integrator`), because
+//     Cave has no closures or function pointers.
+//
+// Rules that hold for every function here:
+//   - No argument makes a function trap. A domain error is a NaN (elementary
+//     functions, as C's Annex F specifies), a `None`, or an `Err(MathError)`.
+//   - Elementary functions follow IEEE 754 / C Annex F for NaN, infinities
+//     and signed zeros. They use the algorithms of FreeBSD's msun (fdlibm,
+//     Sun Microsystems, 1993) as kept in musl libc, with the published
+//     coefficients; the README gives the measured error of each.
+//   - Cave has no way to look at the bits of an `f64`, so everything here
+//     is arithmetic: an exponent is found by comparing with powers of two,
+//     and "clear the low 32 bits" steps of fdlibm are replaced by Veltkamp
+//     splitting. Cave does not fuse or reorder floating-point operations,
+//     which this relies on.
+//   - Every NaN is the same to this module: the sign and payload of a NaN
+//     cannot be observed in Cave. `to_bits` gives 0x7FF8000000000000 for
+//     every NaN, and `sign_bit` and `copysign` treat a NaN as positive.
+
+use std::Option
+use std::Result
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// Why a statistics, linear-algebra or solver function failed.
+///   - `Empty`: the input has no elements (or fewer than the function needs
+///     at all);
+///   - `TooFew`: there are elements, but fewer than the function needs (a
+///     sample variance needs two);
+///   - `LengthMismatch`: two inputs that must have the same length do not,
+///     or a matrix buffer is not `rows * cols` long;
+///   - `InvalidArgument`: a parameter is outside its domain (a quantile
+///     outside 0..1, a window of 0, a NaN bound);
+///   - `Singular`: the matrix is singular (or rank deficient) to working
+///     precision, or the data are constant where a spread is needed;
+///   - `NoBracket`: the function values at the two ends of a root bracket
+///     do not have opposite signs;
+///   - `NotFinite`: a matrix or right-hand side holds a NaN or an infinity,
+///     or a function value given to a solver was one;
+///   - `NotConverged`: the iteration limit was reached first.
+pub enum MathError {
+    Empty,
+    TooFew,
+    LengthMismatch,
+    InvalidArgument,
+    Singular,
+    NoBracket,
+    NotFinite,
+    NotConverged,
+}
+
+/// A short English description of a `MathError`, for messages.
+pub fn error_text(e: MathError) -> str {
+    match e {
+        Empty => { return "empty input" }
+        TooFew => { return "too few values" }
+        LengthMismatch => { return "lengths do not match" }
+        InvalidArgument => { return "argument out of range" }
+        Singular => { return "singular matrix or constant data" }
+        NoBracket => { return "root is not bracketed" }
+        NotFinite => { return "a value is not finite" }
+        NotConverged => { return "did not converge" }
+    }
+}
+
+/// The result of `frexp`: `x == mantissa * 2^exponent` with `0.5 <= |mantissa| < 1`.
+pub struct Frexp {
+    mantissa: f64,
+    exponent: i32,
+}
+
+// A positive finite value as m * 2^e with 1 <= m < 2.
+struct Norm {
+    m: f64,
+    e: i32,
+}
+
+// A value as the unevaluated sum hi + lo.
+struct DD {
+    hi: f64,
+    lo: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Pi, 3.141592653589793 (the nearest `f64`).
+pub fn pi() -> f64 {
+    return 3.141592653589793
+}
+
+/// Tau, 2 pi.
+pub fn tau() -> f64 {
+    return 6.283185307179586
+}
+
+/// Pi / 2.
+pub fn half_pi() -> f64 {
+    return 1.5707963267948966
+}
+
+/// Pi / 4.
+pub fn quarter_pi() -> f64 {
+    return 0.7853981633974483
+}
+
+/// Euler's number e, 2.718281828459045.
+pub fn e() -> f64 {
+    return 2.718281828459045
+}
+
+/// The square root of 2.
+pub fn sqrt2() -> f64 {
+    return 1.4142135623730951
+}
+
+/// 1 / sqrt(2).
+pub fn inv_sqrt2() -> f64 {
+    return 0.7071067811865476
+}
+
+/// The square root of 3.
+pub fn sqrt3() -> f64 {
+    return 1.7320508075688772
+}
+
+/// The natural logarithm of 2.
+pub fn ln2() -> f64 {
+    return 0.6931471805599453
+}
+
+/// The natural logarithm of 10.
+pub fn ln10() -> f64 {
+    return 2.302585092994046
+}
+
+/// log2(e), 1 / ln 2.
+pub fn log2_e() -> f64 {
+    return 1.4426950408889634
+}
+
+/// log10(e), 1 / ln 10.
+pub fn log10_e() -> f64 {
+    return 0.4342944819032518
+}
+
+/// The golden ratio, (1 + sqrt 5) / 2.
+pub fn phi() -> f64 {
+    return 1.618033988749895
+}
+
+/// The Euler-Mascheroni constant, 0.5772156649015329.
+pub fn euler_gamma() -> f64 {
+    return 0.5772156649015329
+}
+
+/// The square root of 2 pi.
+pub fn sqrt_tau() -> f64 {
+    return 2.5066282746310007
+}
+
+/// Positive infinity.
+pub fn infinity() -> f64 {
+    let z = 0.0
+    return 1.0 / z
+}
+
+/// A quiet NaN.
+pub fn nan() -> f64 {
+    let z = 0.0
+    return z / z
+}
+
+/// The gap between 1.0 and the next `f64`, 2^-52.
+pub fn epsilon() -> f64 {
+    return 2.220446049250313e-16
+}
+
+/// The largest finite `f64`, 1.7976931348623157e308.
+pub fn max_f64() -> f64 {
+    return 1.7976931348623157e308
+}
+
+/// The smallest positive normal `f64`, 2^-1022.
+pub fn min_positive() -> f64 {
+    return 2.2250738585072014e-308
+}
+
+/// The smallest positive `f64`, the subnormal 2^-1074.
+pub fn min_subnormal() -> f64 {
+    return 5.0e-324
+}
+
+// ---------------------------------------------------------------------------
+// Classification, sign, and the representation
+// ---------------------------------------------------------------------------
+
+/// Whether `x` is a NaN.
+pub fn is_nan(x: f64) -> bool {
+    return x != x
+}
+
+/// Whether `x` is neither infinite nor a NaN.
+pub fn is_finite(x: f64) -> bool {
+    return x - x == 0.0
+}
+
+/// Whether `x` is positive or negative infinity.
+pub fn is_infinite(x: f64) -> bool {
+    return x == x && x - x != 0.0
+}
+
+/// Whether `x` is finite, not zero and not subnormal.
+pub fn is_normal(x: f64) -> bool {
+    return x - x == 0.0 && std::fabs(x) >= 2.2250738585072014e-308
+}
+
+/// Whether `x` is subnormal: not zero, and smaller in magnitude than 2^-1022.
+pub fn is_subnormal(x: f64) -> bool {
+    return x != 0.0 && std::fabs(x) < 2.2250738585072014e-308
+}
+
+/// Whether the sign bit of `x` is set: true for negative numbers and for `-0.0`. A NaN counts as positive.
+pub fn sign_bit(x: f64) -> bool {
+    if x < 0.0 {
+        return true
+    }
+    if x == 0.0 {
+        return 1.0 / x < 0.0
+    }
+    return false
+}
+
+/// The absolute value of `x` (`std::fabs`).
+pub fn abs(x: f64) -> f64 {
+    return std::fabs(x)
+}
+
+/// -1.0, 0.0 or 1.0 with the sign of `x`; a zero keeps its sign, a NaN gives NaN.
+pub fn signum(x: f64) -> f64 {
+    if x > 0.0 {
+        return 1.0
+    }
+    if x < 0.0 {
+        return -1.0
+    }
+    return x
+}
+
+/// The magnitude of `x` with the sign of `y` (a NaN `y` counts as positive).
+pub fn copysign(x: f64, y: f64) -> f64 {
+    let a = std::fabs(x)
+    if sign_bit(y) {
+        return -a
+    }
+    return a
+}
+
+// 2^k, exact, for -1074 <= k <= 1023.
+fn p2(k: i32) -> f64 {
+    let one: i64 = 1
+    if k >= 0 {
+        if k < 63 {
+            return (one << (k as i64)) as f64
+        }
+        var r = 9.223372036854776e18
+        var n = k - 63
+        while n >= 63 {
+            r = r * 9.223372036854776e18
+            n = n - 63
+        }
+        return r * ((one << (n as i64)) as f64)
+    }
+    if k > -63 {
+        return 1.0 / ((one << ((0 - k) as i64)) as f64)
+    }
+    var r = 1.0842021724855044e-19
+    var n = 0 - k - 63
+    while n >= 63 {
+        r = r * 1.0842021724855044e-19
+        n = n - 63
+    }
+    return r / ((one << (n as i64)) as f64)
+}
+
+// Write a positive finite `ax` as m * 2^e with 1 <= m < 2. Every product
+// here is by a power of two and stays normal, so it is exact.
+fn norm_pos(ax: f64) -> Norm {
+    var y = ax
+    var e = 0
+    if y < 2.2250738585072014e-308 {
+        y = y * 1.8014398509481984e16
+        e = -54
+    }
+    if y >= 1.0 {
+        if y >= 4294967296.0 {
+            if y >= 1.3407807929942597e154 {
+                y = y * 7.458340731200207e-155
+                e = e + 512
+            }
+            if y >= 1.157920892373162e77 {
+                y = y * 8.636168555094445e-78
+                e = e + 256
+            }
+            if y >= 3.402823669209385e38 {
+                y = y * 2.938735877055719e-39
+                e = e + 128
+            }
+            if y >= 1.8446744073709552e19 {
+                y = y * 5.421010862427522e-20
+                e = e + 64
+            }
+            if y >= 4294967296.0 {
+                y = y * 2.3283064365386963e-10
+                e = e + 32
+            }
+        }
+        if y >= 65536.0 {
+            y = y * 1.52587890625e-5
+            e = e + 16
+        }
+        if y >= 256.0 {
+            y = y * 0.00390625
+            e = e + 8
+        }
+        if y >= 16.0 {
+            y = y * 0.0625
+            e = e + 4
+        }
+        if y >= 4.0 {
+            y = y * 0.25
+            e = e + 2
+        }
+        if y >= 2.0 {
+            y = y * 0.5
+            e = e + 1
+        }
+        return Norm { m: y, e: e }
+    }
+    if y < 2.3283064365386963e-10 {
+        if y < 7.458340731200207e-155 {
+            y = y * 1.3407807929942597e154
+            e = e - 512
+        }
+        if y < 8.636168555094445e-78 {
+            y = y * 1.157920892373162e77
+            e = e - 256
+        }
+        if y < 2.938735877055719e-39 {
+            y = y * 3.402823669209385e38
+            e = e - 128
+        }
+        if y < 5.421010862427522e-20 {
+            y = y * 1.8446744073709552e19
+            e = e - 64
+        }
+        if y < 2.3283064365386963e-10 {
+            y = y * 4294967296.0
+            e = e - 32
+        }
+    }
+    if y < 1.52587890625e-5 {
+        y = y * 65536.0
+        e = e - 16
+    }
+    if y < 0.00390625 {
+        y = y * 256.0
+        e = e - 8
+    }
+    if y < 0.0625 {
+        y = y * 16.0
+        e = e - 4
+    }
+    if y < 0.25 {
+        y = y * 4.0
+        e = e - 2
+    }
+    if y < 0.5 {
+        y = y * 2.0
+        e = e - 1
+    }
+    return Norm { m: y * 2.0, e: e - 1 }
+}
+
+/// Split `x` into a mantissa in [0.5, 1) and a power of two, exactly: `x == mantissa * 2^exponent`. Zero, infinities and NaN come back unchanged with exponent 0.
+pub fn frexp(x: f64) -> Frexp {
+    if x == 0.0 || x - x != 0.0 {
+        return Frexp { mantissa: x, exponent: 0 }
+    }
+    let n = norm_pos(std::fabs(x))
+    var m = n.m * 0.5
+    if x < 0.0 {
+        m = -m
+    }
+    return Frexp { mantissa: m, exponent: n.e + 1 }
+}
+
+/// `x * 2^n`, computed without intermediate overflow or underflow and rounded once (to nearest even) when the result is subnormal.
+pub fn ldexp(x: f64, n: i32) -> f64 {
+    var y = x
+    var k = n
+    if k > 1023 {
+        y = y * 8.98846567431158e307
+        k = k - 1023
+        if k > 1023 {
+            y = y * 8.98846567431158e307
+            k = k - 1023
+            if k > 1023 {
+                k = 1023
+            }
+        }
+    } else if k < -1022 {
+        // 2^-969 = 2^-1022 * 2^53: the intermediate keeps all its bits.
+        y = y * 2.004168360008973e-292
+        k = k + 969
+        if k < -1022 {
+            y = y * 2.004168360008973e-292
+            k = k + 969
+            if k < -1022 {
+                k = -1022
+            }
+        }
+    }
+    return y * p2(k)
+}
+
+/// The exponent of `x` as an integer: floor(log2 |x|), exact, also for subnormals. `None` for zero, infinities and NaN.
+pub fn ilogb(x: f64) -> Option<i32> {
+    if x == 0.0 || x - x != 0.0 {
+        return Option::None
+    }
+    let n = norm_pos(std::fabs(x))
+    return Option::Some(n.e)
+}
+
+/// The 64 bits of `x` (IEEE 754 binary64) as an `i64`, so values with the sign bit set are negative integers. Exact for every number; every NaN gives 0x7FF8000000000000 (9221120237041090560).
+pub fn to_bits(x: f64) -> i64 {
+    let min: i64 = -9223372036854775807 - 1
+    if x != x {
+        return 9221120237041090560
+    }
+    var sign: i64 = 0
+    var ax = x
+    if sign_bit(x) {
+        sign = min
+        ax = -x
+    }
+    if ax == 0.0 {
+        return sign
+    }
+    if ax - ax != 0.0 {
+        return sign | 9218868437227405312
+    }
+    if ax < 2.2250738585072014e-308 {
+        // Subnormal: the fraction field is ax / 2^-1074.
+        return sign | ((ax * 4.4989137945431964e161 * 4.4989137945431964e161) as i64)
+    }
+    let n = norm_pos(ax)
+    let frac = (n.m * 4503599627370496.0) as i64 - 4503599627370496
+    return sign | (((n.e + 1023) as i64) << 52) | frac
+}
+
+/// The `f64` whose 64 bits are `bits`; the inverse of `to_bits`. Exact for every pattern that is a number; every NaN pattern gives the same quiet NaN.
+pub fn from_bits(bits: i64) -> f64 {
+    let ex = ((bits >> 52) & 2047) as i32
+    let frac = bits & 4503599627370495
+    var r = 0.0
+    if ex == 2047 {
+        if frac != 0 {
+            return nan()
+        }
+        r = infinity()
+    } else if ex == 0 {
+        r = (frac as f64) * 2.2227587494850775e-162 * 2.2227587494850775e-162
+    } else {
+        // (2^52 + frac) * 2^(ex - 1075), in two exact steps.
+        let m = ((frac + 4503599627370496) as f64) * 2.220446049250313e-16
+        r = m * p2(ex - 1023)
+    }
+    if bits < 0 {
+        return -r
+    }
+    return r
+}
+
+/// The next `f64` after `x` in the direction of `y`, as C's `nextafter`: `y` itself when they are equal, NaN when either is.
+pub fn next_after(x: f64, y: f64) -> f64 {
+    if x != x || y != y {
+        return nan()
+    }
+    if x == y {
+        return y
+    }
+    if x == 0.0 {
+        if y > 0.0 {
+            return 5.0e-324
+        }
+        return -5.0e-324
+    }
+    let b = to_bits(x)
+    // Moving away from zero adds one to the bits; towards zero subtracts.
+    if (x < y) == (x > 0.0) {
+        return from_bits(b + 1)
+    }
+    return from_bits(b - 1)
+}
+
+/// The next `f64` above `x` (towards positive infinity).
+pub fn next_up(x: f64) -> f64 {
+    return next_after(x, infinity())
+}
+
+/// The next `f64` below `x` (towards negative infinity).
+pub fn next_down(x: f64) -> f64 {
+    return next_after(x, -infinity())
+}
+
+/// The size of one unit in the last place of `x`: the gap from `|x|` to the next larger `f64`. Infinity for an infinity, NaN for NaN.
+pub fn ulp(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    let ax = std::fabs(x)
+    if ax - ax != 0.0 {
+        return ax
+    }
+    if ax < 4.450147717014403e-308 {
+        return 5.0e-324
+    }
+    let n = norm_pos(ax)
+    return p2(n.e - 52)
+}
+
+/// How many representable `f64` values apart `a` and `b` are (0 when equal, 1 when adjacent; `+0.0` and `-0.0` are 0 apart). `None` if either is NaN.
+pub fn ulps_between(a: f64, b: f64) -> Option<i64> {
+    if a != a || b != b {
+        return Option::None
+    }
+    // Map the bits to a scale that is monotonic in the value. The two
+    // positions differ by less than 2^63, but their difference can exceed
+    // that, so halve before subtracting.
+    var ia = to_bits(std::fabs(a))
+    var ib = to_bits(std::fabs(b))
+    if sign_bit(a) {
+        ia = 0 - ia
+    }
+    if sign_bit(b) {
+        ib = 0 - ib
+    }
+    var hi = ia
+    var lo = ib
+    if ib > ia {
+        hi = ib
+        lo = ia
+    }
+    if (hi >> 1) - (lo >> 1) >= 4611686018427387903 {
+        return Option::Some(9223372036854775807)
+    }
+    return Option::Some(hi - lo)
+}
+
+/// `x` as an `i64`, truncated toward zero; `None` for NaN, infinities and values outside the `i64` range (where Cave's `as` would trap).
+pub fn to_i64(x: f64) -> Option<i64> {
+    if x >= -9.223372036854776e18 && x < 9.223372036854776e18 {
+        return Option::Some(x as i64)
+    }
+    return Option::None
+}
+
+/// `x` as an `i64`, truncated toward zero and clamped to the `i64` range; NaN gives 0.
+pub fn to_i64_saturating(x: f64) -> i64 {
+    if x != x {
+        return 0
+    }
+    if x >= 9.223372036854776e18 {
+        return 9223372036854775807
+    }
+    if x < -9.223372036854776e18 {
+        return -9223372036854775807 - 1
+    }
+    return x as i64
+}
+
+// ---------------------------------------------------------------------------
+// Rounding and remainders
+// ---------------------------------------------------------------------------
+
+/// The largest whole number not above `x` (`std::floor`).
+pub fn floor(x: f64) -> f64 {
+    return std::floor(x)
+}
+
+/// The smallest whole number not below `x` (`std::ceil`).
+pub fn ceil(x: f64) -> f64 {
+    return std::ceil(x)
+}
+
+/// `x` rounded toward zero (`std::trunc`).
+pub fn trunc(x: f64) -> f64 {
+    return std::trunc(x)
+}
+
+/// `x` rounded to the nearest whole number, halves away from zero (`std::round`).
+pub fn round(x: f64) -> f64 {
+    return std::round(x)
+}
+
+/// `x` rounded to the nearest whole number, halves to the even one (IEEE 754 roundTiesToEven, C's `roundeven`). The sign of a zero result is the sign of `x`.
+pub fn round_even(x: f64) -> f64 {
+    let ax = std::fabs(x)
+    if !(ax < 4503599627370496.0) {
+        return x
+    }
+    // Adding 2^52 rounds to a whole number in the current (nearest-even) mode.
+    let r = (ax + 4503599627370496.0) - 4503599627370496.0
+    if sign_bit(x) {
+        return -r
+    }
+    return r
+}
+
+/// The fractional part of `x`, with the sign of `x`: `x - trunc(x)`. Exact. An infinity gives a zero of its sign.
+pub fn fract(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    if x - x != 0.0 {
+        return copysign(0.0, x)
+    }
+    return copysign(x - std::trunc(x), x)
+}
+
+/// `x` rounded to `digits` decimal places (halves away from zero in the scaled value); `digits` may be negative. This is the usual `round(x * 10^d) / 10^d`, so it inherits the rounding of those two operations.
+pub fn round_to(x: f64, digits: i32) -> f64 {
+    if x - x != 0.0 || x == 0.0 {
+        return x
+    }
+    var d = digits
+    if d > 330 {
+        d = 330
+    }
+    if d < -330 {
+        d = -330
+    }
+    var scale = 1.0
+    var base = 10.0
+    var k = d
+    if k < 0 {
+        k = 0 - k
+    }
+    while k > 0 {
+        if k % 2 == 1 {
+            scale = scale * base
+        }
+        base = base * base
+        k = k / 2
+    }
+    if d >= 0 {
+        let y = x * scale
+        if y - y != 0.0 || std::fabs(y) >= 4503599627370496.0 {
+            // already a whole number at this scale (or too large to scale)
+            return x
+        }
+        return std::round(y) / scale
+    }
+    if scale - scale != 0.0 || std::fabs(x) < 0.5 * scale {
+        return copysign(0.0, x)
+    }
+    return std::round(x / scale) * scale
+}
+
+/// The remainder of `x / y` with the sign of `x` and magnitude below `|y|`, exactly, as C's `fmod`: `x - n*y` where `n` is `x/y` truncated. NaN if `x` is infinite or `y` is zero. Time grows with the difference of the two exponents (about 2000 steps at most).
+pub fn fmod(x: f64, y: f64) -> f64 {
+    if x != x || y != y || x - x != 0.0 || y == 0.0 {
+        return nan()
+    }
+    let ax = std::fabs(x)
+    let ay = std::fabs(y)
+    if ay - ay != 0.0 || ax < ay {
+        return x
+    }
+    if ax == ay {
+        return copysign(0.0, x)
+    }
+    // Shift-and-subtract. t is ay * 2^j, the largest such not above r.
+    let nx = norm_pos(ax)
+    let ny = norm_pos(ay)
+    var j = nx.e - ny.e
+    if ny.m > nx.m {
+        j = j - 1
+    }
+    var r = ax
+    var t = ldexp(ay, j)
+    while j >= 0 {
+        if r >= t {
+            r = r - t
+            if r == 0.0 {
+                break
+            }
+        }
+        t = t * 0.5
+        j = j - 1
+    }
+    return copysign(r, x)
+}
+
+/// The IEEE 754 remainder of `x / y`, exactly, as C's `remainder`: `x - n*y` where `n` is `x/y` rounded to the nearest integer, halves to even. The result lies in [-|y|/2, |y|/2]. NaN if `x` is infinite or `y` is zero.
+pub fn remainder(x: f64, y: f64) -> f64 {
+    if x != x || y != y || x - x != 0.0 || y == 0.0 {
+        return nan()
+    }
+    let p = std::fabs(y)
+    if p - p != 0.0 {
+        return x
+    }
+    var r = x
+    if p <= 8.988465674311579e307 {
+        r = fmod(x, p + p)
+    }
+    var a = std::fabs(r)
+    if a == p {
+        return copysign(0.0, x)
+    }
+    if p < 4.450147717014403e-308 {
+        if a + a > p {
+            a = a - p
+            if a + a >= p {
+                a = a - p
+            }
+        }
+    } else {
+        let half = 0.5 * p
+        if a > half {
+            a = a - p
+            if a >= half {
+                a = a - p
+            }
+        }
+    }
+    if sign_bit(x) {
+        return -a
+    }
+    return a
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers: angles, clamping, interpolation, comparison
+// ---------------------------------------------------------------------------
+
+/// Radians to degrees.
+pub fn to_degrees(radians: f64) -> f64 {
+    return radians * (180.0 / 3.141592653589793)
+}
+
+/// Degrees to radians.
+pub fn to_radians(degrees: f64) -> f64 {
+    return degrees * (3.141592653589793 / 180.0)
+}
+
+/// `x` limited to the range `lo..hi`: `lo` if `x < lo`, `hi` if `x > hi`. A NaN `x` stays NaN; if `lo > hi` the result is `lo`.
+pub fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    if x < lo || lo > hi {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+/// Linear interpolation: `a` at `t = 0`, `b` at `t = 1` (both exactly), and `(1 - t) * a + t * b` between and beyond.
+pub fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    return (1.0 - t) * a + t * b
+}
+
+/// The `t` for which `lerp(a, b, t)` is `x`: `(x - a) / (b - a)`. NaN when `a == b`.
+pub fn inverse_lerp(a: f64, b: f64, x: f64) -> f64 {
+    if a == b {
+        return nan()
+    }
+    return (x - a) / (b - a)
+}
+
+/// The square of `x`.
+pub fn square(x: f64) -> f64 {
+    return x * x
+}
+
+/// The smaller of `a` and `b`; if one is NaN, the other (`std::fmin`).
+pub fn min(a: f64, b: f64) -> f64 {
+    return std::fmin(a, b)
+}
+
+/// The larger of `a` and `b`; if one is NaN, the other (`std::fmax`).
+pub fn max(a: f64, b: f64) -> f64 {
+    return std::fmax(a, b)
+}
+
+/// Whether `a` and `b` are close, as Python's `math.isclose`: `|a - b| <= max(rel_tol * max(|a|, |b|), abs_tol)`. Equal values (infinities included) are close; a NaN is close to nothing.
+pub fn approx_eq(a: f64, b: f64, rel_tol: f64, abs_tol: f64) -> bool {
+    if a == b {
+        return true
+    }
+    if a - a != 0.0 || b - b != 0.0 {
+        return false
+    }
+    let diff = std::fabs(a - b)
+    let scale = std::fmax(std::fabs(a), std::fabs(b))
+    return diff <= rel_tol * scale || diff <= abs_tol
+}
+
+/// Whether `a` and `b` are at most `max_ulps` representable values apart (see `ulps_between`). A NaN is close to nothing.
+pub fn approx_eq_ulps(a: f64, b: f64, max_ulps: i64) -> bool {
+    match ulps_between(a, b) {
+        Some(d) => { return d <= max_ulps }
+        None => { return false }
+    }
+}
+
+// Veltkamp splitting: the high part of `a`, at most 26 significant bits, with
+// `a - split(a)` exact and also at most 26 bits. `|a|` must be below 2^996.
+fn split(a: f64) -> f64 {
+    let c = 134217729.0 * a
+    return c - (c - a)
+}
+
+// a * b exactly, as a double-double (Dekker). No overflow checks.
+fn two_prod(a: f64, b: f64) -> DD {
+    let p = a * b
+    let ah = split(a)
+    let al = a - ah
+    let bh = split(b)
+    let bl = b - bh
+    let e = ((ah * bh - p) + ah * bl + al * bh) + al * bl
+    return DD { hi: p, lo: e }
+}
+
+// ---------------------------------------------------------------------------
+// Exponentials and logarithms (fdlibm e_exp.c, s_expm1.c, e_log.c,
+// s_log1p.c, and FreeBSD's e_log2.c / e_log10.c)
+// ---------------------------------------------------------------------------
+
+// exp(hi - lo) * 2^k for a reduced argument |hi - lo| <= 0.5 ln 2.
+fn exp_kernel(hi: f64, lo: f64, k: i32) -> f64 {
+    let x = hi - lo
+    let xx = x * x
+    let c = x - xx * (0.16666666666666602 + xx * (-0.0027777777777015593 + xx * (6.613756321437934e-5 + xx * (-1.6533902205465252e-6 + xx * 4.1381367970572385e-8))))
+    let y = 1.0 + (x * c / (2.0 - c) - lo + hi)
+    if k == 0 {
+        return y
+    }
+    return ldexp(y, k)
+}
+
+/// e raised to the power `x`. Overflows to infinity above 709.782712893384 and underflows to 0 below -745.1332191019412.
+pub fn exp(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    if x > 709.782712893384 {
+        return infinity()
+    }
+    if x < -745.1332191019411 {
+        return 0.0
+    }
+    let ax = std::fabs(x)
+    if ax < 3.725290298461914e-9 {
+        return 1.0 + x
+    }
+    if ax < 0.3465735912322998 {
+        return exp_kernel(x, 0.0, 0)
+    }
+    var k = 1
+    if ax >= 1.0397205352783203 {
+        if x < 0.0 {
+            k = (1.4426950408889634 * x - 0.5) as i32
+        } else {
+            k = (1.4426950408889634 * x + 0.5) as i32
+        }
+    } else if x < 0.0 {
+        k = -1
+    }
+    let kf = k as f64
+    return exp_kernel(x - kf * 0.6931471803691238, kf * 1.9082149292705877e-10, k)
+}
+
+/// 2 raised to the power `x`; exact when `x` is a whole number (including subnormal results).
+pub fn exp2(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    if x >= 1024.0 {
+        return infinity()
+    }
+    if x <= -1075.0 {
+        return 0.0
+    }
+    // x = k + r with |r| <= 1/2 exactly; 2^r = exp(r ln 2), with r ln 2
+    // carried as a double-double.
+    let kf = std::round(x)
+    let r = x - kf
+    let k = kf as i32
+    if r == 0.0 {
+        return ldexp(1.0, k)
+    }
+    let p = two_prod(r, 0.6931471805599453)
+    let lo = p.lo + r * 2.3190468138462996e-17
+    return exp_kernel(p.hi, 0.0 - lo, k)
+}
+
+/// `exp(x) - 1`, accurate for small `x` where `exp(x) - 1.0` would cancel.
+pub fn expm1(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    let ax = std::fabs(x)
+    var xr = x
+    var c = 0.0
+    var k = 0
+    if ax >= 38.81622314453125 {
+        // |x| >= 56 ln 2
+        if x < 0.0 {
+            return -1.0
+        }
+        if x > 709.782712893384 {
+            return infinity()
+        }
+    }
+    if ax >= 0.3465735912322998 {
+        var hi = 0.0
+        var lo = 0.0
+        if ax < 1.0397205352783203 {
+            if x > 0.0 {
+                hi = x - 0.6931471803691238
+                lo = 1.9082149292705877e-10
+                k = 1
+            } else {
+                hi = x + 0.6931471803691238
+                lo = -1.9082149292705877e-10
+                k = -1
+            }
+        } else {
+            if x < 0.0 {
+                k = (1.4426950408889634 * x - 0.5) as i32
+            } else {
+                k = (1.4426950408889634 * x + 0.5) as i32
+            }
+            let t = k as f64
+            hi = x - t * 0.6931471803691238
+            lo = t * 1.9082149292705877e-10
+        }
+        xr = hi - lo
+        c = (hi - xr) - lo
+    } else if ax < 5.551115123125783e-17 {
+        return x
+    }
+    let hfx = 0.5 * xr
+    let hxs = xr * hfx
+    let r1 = 1.0 + hxs * (-0.03333333333333313 + hxs * (0.0015873015872548146 + hxs * (-7.93650757867488e-5 + hxs * (4.008217827329362e-6 + hxs * -2.0109921818362437e-7))))
+    let t = 3.0 - r1 * hfx
+    var e = hxs * ((r1 - t) / (6.0 - xr * t))
+    if k == 0 {
+        return xr - (xr * e - hxs)
+    }
+    e = xr * (e - c) - c
+    e = e - hxs
+    if k == -1 {
+        return 0.5 * (xr - e) - 0.5
+    }
+    if k == 1 {
+        if xr < -0.25 {
+            return -2.0 * (e - (xr + 0.5))
+        }
+        return 1.0 + 2.0 * (xr - e)
+    }
+    if k < 0 || k > 56 {
+        var y = xr - e + 1.0
+        if k == 1024 {
+            y = y * 2.0 * 8.98846567431158e307
+        } else {
+            y = y * p2(k)
+        }
+        return y - 1.0
+    }
+    let twopk = p2(k)
+    let uf = p2(0 - k)
+    if k < 20 {
+        return (xr - e + (1.0 - uf)) * twopk
+    }
+    return (xr - (e + uf) + 1.0) * twopk
+}
+
+// The polynomial part of fdlibm's log: R(s) with s = f / (2 + f).
+fn log_poly(s: f64) -> f64 {
+    let z = s * s
+    let w = z * z
+    let t1 = w * (0.3999999999940942 + w * (0.22222198432149784 + w * 0.15313837699209373))
+    let t2 = z * (0.6666666666666735 + w * (0.2857142874366239 + w * (0.1818357216161805 + w * 0.14798198605116586)))
+    return t2 + t1
+}
+
+// Write positive finite x as (1 + f) * 2^k with sqrt(2)/2 <= 1 + f < sqrt(2);
+// returns f in `m` and k in `e`.
+fn log_reduce(x: f64) -> Norm {
+    let n = norm_pos(x)
+    if n.m >= 1.4142131805419922 {
+        return Norm { m: n.m * 0.5 - 1.0, e: n.e + 1 }
+    }
+    return Norm { m: n.m - 1.0, e: n.e }
+}
+
+/// The natural logarithm of `x`. NaN for `x < 0`, negative infinity for zero.
+pub fn ln(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    if x <= 0.0 {
+        if x == 0.0 {
+            return -infinity()
+        }
+        return nan()
+    }
+    if x - x != 0.0 {
+        return x
+    }
+    if x == 1.0 {
+        return 0.0
+    }
+    let n = log_reduce(x)
+    let f = n.m
+    let hfsq = 0.5 * f * f
+    let s = f / (2.0 + f)
+    let r = log_poly(s)
+    let dk = n.e as f64
+    return s * (hfsq + r) + dk * 1.9082149292705877e-10 - hfsq + f + dk * 0.6931471803691238
+}
+
+/// The base-2 logarithm of `x`; exact for powers of two. NaN for `x < 0`, negative infinity for zero.
+pub fn log2(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    if x <= 0.0 {
+        if x == 0.0 {
+            return -infinity()
+        }
+        return nan()
+    }
+    if x - x != 0.0 {
+        return x
+    }
+    if x == 1.0 {
+        return 0.0
+    }
+    let n = log_reduce(x)
+    let f = n.m
+    let hfsq = 0.5 * f * f
+    let s = f / (2.0 + f)
+    let r = log_poly(s)
+    // hi + lo = f - hfsq + s * (hfsq + r), with hi short enough that
+    // hi * IVLN2HI is exact.
+    let hi = split(f - hfsq)
+    let lo = (f - hi) - hfsq + s * (hfsq + r)
+    var val_hi = hi * 1.4426950407214463
+    var val_lo = (lo + hi) * 1.6751713164886512e-10 + lo * 1.4426950407214463
+    let y = n.e as f64
+    let w = y + val_hi
+    val_lo = val_lo + ((y - w) + val_hi)
+    val_hi = w
+    return val_lo + val_hi
+}
+
+/// The base-10 logarithm of `x`. NaN for `x < 0`, negative infinity for zero.
+pub fn log10(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    if x <= 0.0 {
+        if x == 0.0 {
+            return -infinity()
+        }
+        return nan()
+    }
+    if x - x != 0.0 {
+        return x
+    }
+    if x == 1.0 {
+        return 0.0
+    }
+    let n = log_reduce(x)
+    let f = n.m
+    let hfsq = 0.5 * f * f
+    let s = f / (2.0 + f)
+    let r = log_poly(s)
+    let hi = split(f - hfsq)
+    let lo = (f - hi) - hfsq + s * (hfsq + r)
+    var val_hi = hi * 0.4342944818781689
+    let dk = n.e as f64
+    let y = dk * 0.30102999566361177
+    var val_lo = dk * 3.694239077158931e-13 + (lo + hi) * 2.5082946711645275e-11 + lo * 0.4342944818781689
+    let w = y + val_hi
+    val_lo = val_lo + ((y - w) + val_hi)
+    val_hi = w
+    return val_lo + val_hi
+}
+
+/// The logarithm of `x` in base `base`: `ln(x) / ln(base)`, with `log2` and `log10` used for those bases. About 1 ulp less accurate than `ln`.
+pub fn log(x: f64, base: f64) -> f64 {
+    if base == 2.0 {
+        return log2(x)
+    }
+    if base == 10.0 {
+        return log10(x)
+    }
+    return ln(x) / ln(base)
+}
+
+/// `ln(1 + x)`, accurate for small `x` where `1.0 + x` would lose digits. NaN for `x < -1`, negative infinity for -1.
+pub fn ln1p(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    if x <= -1.0 {
+        if x == -1.0 {
+            return -infinity()
+        }
+        return nan()
+    }
+    if x - x != 0.0 {
+        return x
+    }
+    let ax = std::fabs(x)
+    if ax < 1.1102230246251565e-16 {
+        return x
+    }
+    var k = 0
+    var f = x
+    var c = 0.0
+    if !(x < 0.4142136573791504 && x > -0.292893648147583) {
+        let u = 1.0 + x
+        let n = log_reduce(u)
+        k = n.e
+        f = n.m
+        if k < 54 {
+            if k >= 2 {
+                c = 1.0 - (u - x)
+            } else {
+                c = x - (u - 1.0)
+            }
+            c = c / u
+        }
+    }
+    let hfsq = 0.5 * f * f
+    let s = f / (2.0 + f)
+    let r = log_poly(s)
+    let dk = k as f64
+    return s * (hfsq + r) + (dk * 1.9082149292705877e-10 + c) - hfsq + f + dk * 0.6931471803691238
+}
+
+// ---------------------------------------------------------------------------
+// Powers and roots (fdlibm e_pow.c, s_cbrt.c; musl hypot.c)
+// ---------------------------------------------------------------------------
+
+// 0 if y is not an integer, 1 if it is an odd integer, 2 if even.
+fn int_kind(y: f64) -> i32 {
+    let ay = std::fabs(y)
+    if ay >= 9007199254740992.0 {
+        return 2
+    }
+    if ay < 1.0 {
+        return 0
+    }
+    if std::floor(ay) != ay {
+        return 0
+    }
+    let h = ay * 0.5
+    if std::floor(h) == h {
+        return 2
+    }
+    return 1
+}
+
+/// `x` raised to the power `y`, with every special case of C's `pow` (Annex F.10.4.4): `pow(x, 0)` and `pow(1, y)` are 1 even for NaN; a negative `x` with a non-integer `y` gives NaN; zeros and infinities follow the sign rules for odd integer `y`.
+pub fn pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 || x == 1.0 {
+        return 1.0
+    }
+    if x != x || y != y {
+        return nan()
+    }
+    let ax0 = std::fabs(x)
+    let ay = std::fabs(y)
+    let x_neg = sign_bit(x)
+    var yisint = 0
+    if x_neg {
+        yisint = int_kind(y)
+    }
+    if ay - ay != 0.0 {
+        // y is an infinity
+        if ax0 == 1.0 {
+            return 1.0
+        }
+        if (ax0 > 1.0) == (y > 0.0) {
+            return ay
+        }
+        return 0.0
+    }
+    if y == 1.0 {
+        return x
+    }
+    if y == -1.0 {
+        return 1.0 / x
+    }
+    if y == 2.0 {
+        return x * x
+    }
+    if y == 0.5 && !x_neg {
+        return std::sqrt(x)
+    }
+    if ax0 == 0.0 || ax0 - ax0 != 0.0 || ax0 == 1.0 {
+        // x is 0, an infinity or -1
+        var z = ax0
+        if y < 0.0 {
+            z = 1.0 / z
+        }
+        if x_neg {
+            if ax0 == 1.0 && yisint == 0 {
+                return nan()
+            }
+            if yisint == 1 {
+                z = -z
+            }
+        }
+        return z
+    }
+    var s = 1.0
+    if x_neg {
+        if yisint == 0 {
+            return nan()
+        }
+        if yisint == 1 {
+            s = -1.0
+        }
+    }
+    var t1 = 0.0
+    var t2 = 0.0
+    if ay >= 1.8446761665895596e19 {
+        // |y| > 2^64: x is not 1, so the result is 0 or infinity (y is an
+        // even integer, so the sign is positive)
+        if (ax0 < 1.0) == (y < 0.0) {
+            return infinity()
+        }
+        return 0.0
+    }
+    {
+        // log2(ax) as t1 + t2, about 70 bits
+        let nm = norm_pos(ax0)
+        var n = nm.e
+        var ax = nm.m
+        var bp = 1.0
+        var dp_h = 0.0
+        var dp_l = 0.0
+        if ax >= 1.7320499420166016 {
+            // above about sqrt(3): use the next binade
+            n = n + 1
+            ax = ax * 0.5
+        } else if ax >= 1.224745750427246 {
+            // above about sqrt(3/2)
+            bp = 1.5
+            dp_h = 0.5849624872207642
+            dp_l = 1.350039202129749e-8
+        }
+        let u = ax - bp
+        let v = 1.0 / (ax + bp)
+        let ss = u * v
+        let s_h = split(ss)
+        let t_h0 = split(ax + bp)
+        let t_l0 = ax - (t_h0 - bp)
+        let s_l = v * ((u - s_h * t_h0) - s_h * t_l0)
+        var s2 = ss * ss
+        var r = s2 * s2 * (0.5999999999999946 + s2 * (0.4285714285785502 + s2 * (0.33333332981837743 + s2 * (0.272728123808534 + s2 * (0.23066074577556175 + s2 * 0.20697501780033842)))))
+        r = r + s_l * (s_h + ss)
+        s2 = s_h * s_h
+        let t_h = split(3.0 + s2 + r)
+        let t_l = r - ((t_h - 3.0) - s2)
+        let u2 = s_h * t_h
+        let v2 = s_l * t_h + t_l * ss
+        let p_h = split(u2 + v2)
+        let p_l = v2 - (p_h - u2)
+        let z_h = 0.9617967009544373 * p_h
+        let z_l = -7.028461650952758e-9 * p_h + p_l * 0.9617966939259756 + dp_l
+        let t = n as f64
+        t1 = split(((z_h + z_l) + dp_h) + t)
+        t2 = z_l - (((t1 - t) - dp_h) - z_h)
+    }
+    // y * log2(x) as p_h + p_l
+    let y1 = split(y)
+    let p_l = (y - y1) * t1 + y * t2
+    var p_h = y1 * t1
+    var z = p_l + p_h
+    if z >= 1024.0 {
+        if z > 1024.0 || p_l + 8.008566259537294e-17 > z - p_h {
+            return s * infinity()
+        }
+    } else if z <= -1075.0 {
+        if z < -1075.0 || p_l <= z - p_h {
+            return s * 0.0
+        }
+    }
+    var n = 0
+    if std::fabs(z) > 0.5 {
+        let t = std::round(z)
+        n = t as i32
+        p_h = p_h - t
+    }
+    let t = split(p_l + p_h)
+    let u = t * 0.6931471824645996
+    let v = (p_l - (t - p_h)) * 0.6931471805599453 + t * -1.904654299957768e-9
+    z = u + v
+    let w = v - (z - u)
+    let tt = z * z
+    let t3 = z - tt * (0.16666666666666602 + tt * (-0.0027777777777015593 + tt * (6.613756321437934e-5 + tt * (-1.6533902205465252e-6 + tt * 4.1381367970572385e-8))))
+    let r = (z * t3) / (t3 - 2.0) - (w + z * w)
+    z = 1.0 - (r - z)
+    if n != 0 {
+        z = ldexp(z, n)
+    }
+    return s * z
+}
+
+/// `x` raised to an integer power, by repeated squaring; exact while the intermediate products are exact, and within a few ulp otherwise (use `pow` for a correctly rounded-to-1-ulp result). `powi(x, 0)` is 1.
+pub fn powi(x: f64, n: i32) -> f64 {
+    var k: i64 = n as i64
+    var inv = false
+    if k < 0 {
+        k = 0 - k
+        inv = true
+    }
+    var r = 1.0
+    var b = x
+    while k > 0 {
+        if k % 2 == 1 {
+            r = r * b
+        }
+        k = k / 2
+        if k > 0 {
+            b = b * b
+        }
+    }
+    if inv {
+        return 1.0 / r
+    }
+    return r
+}
+
+/// The square root of `x`, correctly rounded (`std::sqrt`). NaN for `x < 0`.
+pub fn sqrt(x: f64) -> f64 {
+    return std::sqrt(x)
+}
+
+/// The cube root of `x`, for every `x` (negative too); exact for perfect cubes.
+pub fn cbrt(x: f64) -> f64 {
+    if x == 0.0 || x - x != 0.0 {
+        return x
+    }
+    let nm = norm_pos(std::fabs(x))
+    // |x| = z * 2^(3q) with 1 <= z < 8
+    let q = (nm.e + 3072) / 3 - 1024
+    let rem = (nm.e + 3072) % 3
+    let m = nm.m
+    // cbrt(m) on [1, 2) to about 1e-4 (the polynomial of CORE-MATH's cbrt)
+    var t = 0.5528234184016472 + m * (0.5871142918266982 + m * (-0.16296967194987905 + m * 0.02310496411078147))
+    var z = m
+    if rem == 1 {
+        t = t * 1.2599210498948732
+        z = m * 2.0
+    } else if rem == 2 {
+        t = t * 1.5874010519681996
+        z = m * 4.0
+    }
+    // One Halley step: about 40 bits.
+    let t3 = t * t * t
+    t = t * (t3 + 2.0 * z) / (2.0 * t3 + z)
+    // fdlibm's last step: round t up to 23 bits so that t * t is exact,
+    // then one Newton step in which only the small correction is rounded.
+    let tr = (((t * 4194304.0) as i64 + 1) as f64) * 2.384185791015625e-7
+    let sq = tr * tr
+    var r = z / sq
+    let w = tr + tr
+    r = (r - tr) / (w + r)
+    t = tr + tr * r
+    t = t * p2(q)
+    if x < 0.0 {
+        return -t
+    }
+    return t
+}
+
+// x * x as hi + lo (musl's sq).
+fn sq_dd(x: f64) -> DD {
+    let xh = split(x)
+    let xl = x - xh
+    let hi = x * x
+    let lo = xh * xh - hi + 2.0 * xh * xl + xl * xl
+    return DD { hi: hi, lo: lo }
+}
+
+/// sqrt(x^2 + y^2) without overflow or underflow in the squares. Infinite if either argument is, even when the other is NaN.
+pub fn hypot(x: f64, y: f64) -> f64 {
+    var a = std::fabs(x)
+    var b = std::fabs(y)
+    if (a == a && a - a != 0.0) || (b == b && b - b != 0.0) {
+        return infinity()
+    }
+    if a != a || b != b {
+        return nan()
+    }
+    if a < b {
+        let t = a
+        a = b
+        b = t
+    }
+    if b == 0.0 {
+        return a
+    }
+    if b < a * 5.421010862427522e-20 {
+        return a + b
+    }
+    var z = 1.0
+    if a >= 6.703903964971299e153 {
+        z = 5.260135901548374e210
+        a = a * 1.90109156629516e-211
+        b = b * 1.90109156629516e-211
+    } else if b < 3.4395525670743494e-136 {
+        z = 1.90109156629516e-211
+        a = a * 5.260135901548374e210
+        b = b * 5.260135901548374e210
+    }
+    let ha = sq_dd(a)
+    let hb = sq_dd(b)
+    return z * std::sqrt(hb.lo + ha.lo + hb.hi + ha.hi)
+}
+
+// ---------------------------------------------------------------------------
+// Trigonometric functions (fdlibm k_sin.c, k_cos.c, k_tan.c, e_rem_pio2.c,
+// s_atan.c, e_asin.c, e_acos.c, e_atan2.c)
+// ---------------------------------------------------------------------------
+
+// x reduced by a multiple of pi/2: x = n * (pi/2) + (y0 + y1), |y0 + y1| <= pi/4
+// (or a hair above), with n known modulo 4.
+struct Rem {
+    n: i32,
+    y0: f64,
+    y1: f64,
+}
+
+/// The result of `sin_cos`.
+pub struct SinCos {
+    sin: f64,
+    cos: f64,
+}
+
+// sin(x + y) for |x| <= pi/4, y the tail of x (iy = 0 means y is 0).
+fn k_sin(x: f64, y: f64, iy: i32) -> f64 {
+    let z = x * x
+    let w = z * z
+    let r = 0.00833333333332249 + z * (-0.0001984126982985795 + z * 2.7557313707070068e-6) + z * w * (-2.5050760253406863e-8 + z * 1.58969099521155e-10)
+    let v = z * x
+    if iy == 0 {
+        return x + v * (-0.16666666666666632 + z * r)
+    }
+    return x - ((z * (0.5 * y - v * r) - y) - v * -0.16666666666666632)
+}
+
+// cos(x + y) for |x| <= pi/4.
+fn k_cos(x: f64, y: f64) -> f64 {
+    let z = x * x
+    let w = z * z
+    let r = z * (0.0416666666666666 + z * (-0.001388888888887411 + z * 2.480158728947673e-5)) + w * w * (-2.7557314351390663e-7 + z * (2.087572321298175e-9 + z * -1.1359647557788195e-11))
+    let hz = 0.5 * z
+    let w1 = 1.0 - hz
+    return w1 + (((1.0 - w1) - hz) + (z * r - x * y))
+}
+
+// tan(x + y) for |x| <= pi/4 if odd is 0, and -1 / tan(x + y) if odd is 1.
+fn k_tan(x0: f64, y0: f64, odd: i32) -> f64 {
+    var x = x0
+    var y = y0
+    let big = std::fabs(x) >= 0.6743354797363281
+    let neg = x < 0.0
+    if big {
+        if neg {
+            x = -x
+            y = -y
+        }
+        x = (0.7853981633974483 - x) + (3.061616997868383e-17 - y)
+        y = 0.0
+    }
+    let z = x * x
+    let w = z * z
+    let r0 = 0.13333333333320124 + w * (0.021869488294859542 + w * (0.0035920791075913124 + w * (0.0005880412408202641 + w * (7.817944429395571e-5 + w * -1.8558637485527546e-5))))
+    let v0 = z * (0.05396825397622605 + w * (0.0088632398235993 + w * (0.0014562094543252903 + w * (0.0002464631348184699 + w * (7.140724913826082e-5 + w * 2.590730518636337e-5)))))
+    let s = z * x
+    let r = y + z * (s * (r0 + v0) + y) + s * 0.3333333333333341
+    let w1 = x + r
+    if big {
+        let sg = 1.0 - 2.0 * (odd as f64)
+        let v = sg - 2.0 * (x + (r - w1 * w1 / (w1 + sg)))
+        if neg {
+            return -v
+        }
+        return v
+    }
+    if odd == 0 {
+        return w1
+    }
+    // -1 / (x + r), accurately
+    let w0 = split(w1)
+    let v = r - (w0 - x)
+    let a = -1.0 / w1
+    let a0 = split(a)
+    return a0 + a * (1.0 + a0 * w0 + a0 * v)
+}
+
+// The 24-bit digits of 2/pi, digit i having weight 2^(-24 (i + 1)).
+fn two_over_pi() -> [i64; 66] {
+    return [
+        10680707, 7228996, 1387004, 2578385, 16069853, 12639074, 9804092, 4427841,
+        16666979, 11263675, 12935607, 2387514, 4345298, 14681673, 3074569, 13734428,
+        16653803, 1880361, 10960616, 8533493, 3062596, 8710556, 7349940, 6258241,
+        3772886, 3769171, 3798172, 8675211, 12450088, 3874808, 9961438, 366607,
+        15675153, 9132554, 7151469, 3571407, 2607881, 12013382, 4155038, 6285869,
+        7677882, 13102053, 15825725, 473591, 9065106, 15363067, 6271263, 9264392,
+        5636912, 4652155, 7056368, 13614112, 10155062, 1944035, 9527646, 15080200,
+        6658437, 6231200, 6832269, 16767104, 5075751, 3212806, 1398474, 7579849,
+        6349435, 12618859
+    ]
+}
+
+// Bits pos .. pos+23 of the number whose base-2^24 digits (least significant
+// first) are p; positions below 0 read as zero.
+fn bits24(p: &[i64; 12], pos: i32) -> i64 {
+    if pos <= -24 {
+        return 0
+    }
+    if pos < 0 {
+        return (p[0] << ((0 - pos) as i64)) & 16777215
+    }
+    let idx = pos / 24
+    let off = (pos % 24) as i64
+    if idx > 11 {
+        return 0
+    }
+    var v = p[idx] >> off
+    if off > 0 && idx < 11 {
+        v = v | (p[idx + 1] << (24 - off))
+    }
+    return v & 16777215
+}
+
+// Payne-Hanek reduction for ax >= 2^20 (finite, positive): multiply the
+// 53-bit significand by a 216-bit window of 2/pi in integer arithmetic. The
+// fraction is kept to more than 130 bits below the binary point, enough for
+// every double (the nearest any is to a multiple of pi/2 is about 2^-62
+// relative), so the result is as accurate as for small arguments.
+fn rem_pio2_big(ax: f64) -> Rem {
+    let nm = norm_pos(ax)
+    let mant = (nm.m * 4503599627370496.0) as i64
+    let e = nm.e - 52
+    var i0 = 0
+    if e >= 26 {
+        i0 = (e - 2) / 24
+    }
+    let tab = two_over_pi()
+    let m0 = mant & 16777215
+    let m1 = (mant >> 24) & 16777215
+    let m2 = mant >> 48
+    // p = mant * window, least significant digit first
+    var p: [i64; 12] = [0; 12]
+    var carry: i64 = 0
+    for k in 0..12 {
+        var acc = carry
+        if k < 9 {
+            acc = acc + m0 * tab[i0 + 8 - k]
+        }
+        if k >= 1 && k < 10 {
+            acc = acc + m1 * tab[i0 + 9 - k]
+        }
+        if k >= 2 && k < 11 {
+            acc = acc + m2 * tab[i0 + 10 - k]
+        }
+        p[k] = acc & 16777215
+        carry = acc >> 24
+    }
+    // The binary point is b0 bits up from the bottom of p.
+    let b0 = 216 - e + 24 * i0
+    var q = (bits24(&p, b0) & 3) as i32
+    var f: [i64; 9] = [0; 9]
+    for j in 0..9 {
+        f[j] = bits24(&p, b0 - 24 * (j + 1))
+    }
+    var neg = false
+    if f[0] >= 8388608 {
+        // fraction >= 1/2: use fraction - 1 and the next quadrant
+        neg = true
+        q = q + 1
+        var c: i64 = 1
+        var j = 8
+        while j >= 0 {
+            let d = (16777215 - f[j]) + c
+            f[j] = d & 16777215
+            c = d >> 24
+            j = j - 1
+        }
+    }
+    var j0 = 0
+    while j0 < 9 && f[j0] == 0 {
+        j0 = j0 + 1
+    }
+    if j0 == 9 {
+        return Rem { n: q & 3, y0: 0.0, y1: 0.0 }
+    }
+    var d: [i64; 5] = [0; 5]
+    for j in 0..5 {
+        if j0 + j < 9 {
+            d[j] = f[j0 + j]
+        }
+    }
+    let hi = ((d[0] * 16777216 + d[1]) as f64) * p2(-24 * (j0 + 2))
+    let lo = ((d[2] * 16777216 + d[3]) as f64) * p2(-24 * (j0 + 4)) + (d[4] as f64) * p2(-24 * (j0 + 5))
+    // (hi + lo) * pi/2
+    let pr = two_prod(hi, 1.5707963267948966)
+    let t = pr.lo + (hi * 6.123233995736766e-17 + lo * 1.5707963267948966)
+    var y0 = pr.hi + t
+    var y1 = t - (y0 - pr.hi)
+    if neg {
+        y0 = -y0
+        y1 = -y1
+    }
+    return Rem { n: q & 3, y0: y0, y1: y1 }
+}
+
+// Reduce a finite x with |x| > pi/4.
+fn rem_pio2(x: f64) -> Rem {
+    let ax = std::fabs(x)
+    if ax < 1647099.0 {
+        // |x| < 2^20 pi/2: Cody-Waite with a 3-part pi/2 (33 + 33 + 53 bits)
+        let fnn = (x * 0.6366197723675814 + 6755399441055744.0) - 6755399441055744.0
+        let n = fnn as i32
+        var r = x - fnn * 1.5707963267341256
+        var w = fnn * 6.077100506506192e-11
+        var y0 = r - w
+        if std::fabs(y0) * 65536.0 < ax {
+            // cancellation: second round, good to 118 bits
+            let t = r
+            w = fnn * 6.077100506303966e-11
+            r = t - w
+            w = fnn * 2.0222662487959506e-21 - ((t - r) - w)
+            y0 = r - w
+            if std::fabs(y0) * 562949953421312.0 < ax {
+                // third round, good to 151 bits
+                let t2 = r
+                w = fnn * 2.0222662487111665e-21
+                r = t2 - w
+                w = fnn * 8.4784276603689e-32 - ((t2 - r) - w)
+                y0 = r - w
+            }
+        }
+        let y1 = (r - y0) - w
+        return Rem { n: n & 3, y0: y0, y1: y1 }
+    }
+    let b = rem_pio2_big(ax)
+    if x < 0.0 {
+        return Rem { n: (4 - b.n) & 3, y0: -b.y0, y1: -b.y1 }
+    }
+    return b
+}
+
+/// The sine of `x` (radians). The argument is reduced with pi to as many bits as it takes (Payne-Hanek for large `x`), so the result is accurate for every finite `x`. NaN for an infinity.
+pub fn sin(x: f64) -> f64 {
+    let ax = std::fabs(x)
+    if ax < 0.7853984832763672 {
+        if ax < 1.4901161193847656e-8 {
+            return x
+        }
+        return k_sin(x, 0.0, 0)
+    }
+    if x - x != 0.0 {
+        return nan()
+    }
+    let r = rem_pio2(x)
+    if r.n == 0 {
+        return k_sin(r.y0, r.y1, 1)
+    }
+    if r.n == 1 {
+        return k_cos(r.y0, r.y1)
+    }
+    if r.n == 2 {
+        return -k_sin(r.y0, r.y1, 1)
+    }
+    return -k_cos(r.y0, r.y1)
+}
+
+/// The cosine of `x` (radians), accurate for every finite `x`. NaN for an infinity.
+pub fn cos(x: f64) -> f64 {
+    let ax = std::fabs(x)
+    if ax < 0.7853984832763672 {
+        if ax < 1.0536709282860102e-8 {
+            return 1.0
+        }
+        return k_cos(x, 0.0)
+    }
+    if x - x != 0.0 {
+        return nan()
+    }
+    let r = rem_pio2(x)
+    if r.n == 0 {
+        return k_cos(r.y0, r.y1)
+    }
+    if r.n == 1 {
+        return -k_sin(r.y0, r.y1, 1)
+    }
+    if r.n == 2 {
+        return -k_cos(r.y0, r.y1)
+    }
+    return k_sin(r.y0, r.y1, 1)
+}
+
+/// The tangent of `x` (radians), accurate for every finite `x`. NaN for an infinity.
+pub fn tan(x: f64) -> f64 {
+    let ax = std::fabs(x)
+    if ax < 0.7853984832763672 {
+        if ax < 7.450580596923828e-9 {
+            return x
+        }
+        return k_tan(x, 0.0, 0)
+    }
+    if x - x != 0.0 {
+        return nan()
+    }
+    let r = rem_pio2(x)
+    return k_tan(r.y0, r.y1, r.n & 1)
+}
+
+/// The sine and cosine of `x` together, from one argument reduction; each is exactly what `sin` and `cos` return.
+pub fn sin_cos(x: f64) -> SinCos {
+    let ax = std::fabs(x)
+    if ax < 0.7853984832763672 {
+        return SinCos { sin: sin(x), cos: cos(x) }
+    }
+    if x - x != 0.0 {
+        return SinCos { sin: nan(), cos: nan() }
+    }
+    let r = rem_pio2(x)
+    let s = k_sin(r.y0, r.y1, 1)
+    let c = k_cos(r.y0, r.y1)
+    if r.n == 0 {
+        return SinCos { sin: s, cos: c }
+    }
+    if r.n == 1 {
+        return SinCos { sin: c, cos: -s }
+    }
+    if r.n == 2 {
+        return SinCos { sin: -s, cos: -c }
+    }
+    return SinCos { sin: -c, cos: s }
+}
+
+// asin's rational approximation R(z) on [0, 0.25].
+fn asin_r(z: f64) -> f64 {
+    let p = z * (0.16666666666666666 + z * (-0.3255658186224009 + z * (0.20121253213486293 + z * (-0.04005553450067941 + z * (0.0007915349942898145 + z * 3.479331075960212e-5)))))
+    let q = 1.0 + z * (-2.403394911734414 + z * (2.0209457602335057 + z * (-0.6882839716054533 + z * 0.07703815055590194)))
+    return p / q
+}
+
+/// The arc sine of `x`, in [-pi/2, pi/2]. NaN for `|x| > 1`.
+pub fn asin(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    let ax = std::fabs(x)
+    if ax >= 1.0 {
+        if ax == 1.0 {
+            return x * 1.5707963267948966
+        }
+        return nan()
+    }
+    if ax < 0.5 {
+        if ax < 1.4901161193847656e-8 {
+            return x
+        }
+        return x + x * asin_r(x * x)
+    }
+    let z = (1.0 - ax) * 0.5
+    let s = std::sqrt(z)
+    let r = asin_r(z)
+    var v = 0.0
+    if ax >= 0.9749999046325684 {
+        v = 1.5707963267948966 - (2.0 * (s + s * r) - 6.123233995736766e-17)
+    } else {
+        let f = split(s)
+        let c = (z - f * f) / (s + f)
+        v = 0.5 * 1.5707963267948966 - (2.0 * s * r - (6.123233995736766e-17 - 2.0 * c) - (0.5 * 1.5707963267948966 - 2.0 * f))
+    }
+    if x < 0.0 {
+        return -v
+    }
+    return v
+}
+
+/// The arc cosine of `x`, in [0, pi]. NaN for `|x| > 1`.
+pub fn acos(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    let ax = std::fabs(x)
+    if ax >= 1.0 {
+        if x == 1.0 {
+            return 0.0
+        }
+        if x == -1.0 {
+            return 2.0 * 1.5707963267948966
+        }
+        return nan()
+    }
+    if ax < 0.5 {
+        if ax <= 6.938893903907228e-18 {
+            return 1.5707963267948966
+        }
+        return 1.5707963267948966 - (x - (6.123233995736766e-17 - x * asin_r(x * x)))
+    }
+    if x < 0.0 {
+        let z = (1.0 + x) * 0.5
+        let s = std::sqrt(z)
+        let w = asin_r(z) * s - 6.123233995736766e-17
+        return 2.0 * (1.5707963267948966 - (s + w))
+    }
+    let z = (1.0 - x) * 0.5
+    let s = std::sqrt(z)
+    let df = split(s)
+    let c = (z - df * df) / (s + df)
+    let w = asin_r(z) * s + c
+    return 2.0 * (df + w)
+}
+
+/// The arc tangent of `x`, in [-pi/2, pi/2].
+pub fn atan(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    let ax = std::fabs(x)
+    if ax >= 7.378697629483821e19 {
+        if x < 0.0 {
+            return -1.5707963267948966
+        }
+        return 1.5707963267948966
+    }
+    var hi = 0.0
+    var lo = 0.0
+    var t = x
+    var direct = false
+    if ax < 0.4375 {
+        if ax < 7.450580596923828e-9 {
+            return x
+        }
+        direct = true
+    } else if ax < 1.1875 {
+        if ax < 0.6875 {
+            t = (2.0 * ax - 1.0) / (2.0 + ax)
+            hi = 0.4636476090008061
+            lo = 2.2698777452961687e-17
+        } else {
+            t = (ax - 1.0) / (ax + 1.0)
+            hi = 0.7853981633974483
+            lo = 3.061616997868383e-17
+        }
+    } else if ax < 2.4375 {
+        t = (ax - 1.5) / (1.0 + 1.5 * ax)
+        hi = 0.982793723247329
+        lo = 1.3903311031230998e-17
+    } else {
+        t = -1.0 / ax
+        hi = 1.5707963267948966
+        lo = 6.123233995736766e-17
+    }
+    let z = t * t
+    let w = z * z
+    let s1 = z * (0.3333333333333293 + w * (0.14285714272503466 + w * (0.09090887133436507 + w * (0.06661073137387531 + w * (0.049768779946159324 + w * 0.016285820115365782)))))
+    let s2 = w * (-0.19999999999876483 + w * (-0.11111110405462356 + w * (-0.0769187620504483 + w * (-0.058335701337905735 + w * -0.036531572744216916))))
+    if direct {
+        return t - t * (s1 + s2)
+    }
+    let v = hi - ((t * (s1 + s2) - lo) - t)
+    if x < 0.0 {
+        return -v
+    }
+    return v
+}
+
+/// The angle of the point (`x`, `y`) in (-pi, pi], as C's `atan2(y, x)`, with all its special cases: signed zeros select 0 or pi, and infinities give multiples of pi/4.
+pub fn atan2(y: f64, x: f64) -> f64 {
+    if x != x || y != y {
+        return nan()
+    }
+    if x == 1.0 {
+        return atan(y)
+    }
+    let pi_v = 3.141592653589793
+    let pi_lo = 1.2246467991473532e-16
+    let y_neg = sign_bit(y)
+    let x_neg = sign_bit(x)
+    if y == 0.0 {
+        if !x_neg {
+            return y
+        }
+        if y_neg {
+            return -pi_v
+        }
+        return pi_v
+    }
+    if x == 0.0 {
+        if y_neg {
+            return -pi_v / 2.0
+        }
+        return pi_v / 2.0
+    }
+    let ax = std::fabs(x)
+    let ay = std::fabs(y)
+    if ax - ax != 0.0 {
+        var v = 0.0
+        if ay - ay != 0.0 {
+            v = pi_v / 4.0
+            if x_neg {
+                v = 3.0 * pi_v / 4.0
+            }
+        } else if x_neg {
+            v = pi_v
+        }
+        if y_neg {
+            return -v
+        }
+        return v
+    }
+    if ay - ay != 0.0 {
+        if y_neg {
+            return -pi_v / 2.0
+        }
+        return pi_v / 2.0
+    }
+    let z = atan(std::fabs(y / x))
+    if x_neg {
+        if y_neg {
+            return (z - pi_lo) - pi_v
+        }
+        return pi_v - (z - pi_lo)
+    }
+    if y_neg {
+        return -z
+    }
+    return z
+}
+
+// ---------------------------------------------------------------------------
+// Hyperbolic functions (musl sinh.c, cosh.c, tanh.c, asinh.c, acosh.c,
+// atanh.c)
+// ---------------------------------------------------------------------------
+
+// exp(x) / 2 for x near or above the overflow threshold of exp, without
+// overflowing early: exp(x - k ln 2) * 2^(k - 1) with k = 2043.
+fn expo2(x: f64) -> f64 {
+    let scale = 2.247116418577895e307
+    return exp(x - 1416.0996898839683) * scale * scale
+}
+
+/// The hyperbolic sine of `x`.
+pub fn sinh(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    var h = 0.5
+    if x < 0.0 {
+        h = -0.5
+    }
+    let ax = std::fabs(x)
+    if ax < 709.7822265625 {
+        let t = expm1(ax)
+        if ax < 1.0 {
+            if ax < 1.4901161193847656e-8 {
+                return x
+            }
+            return h * (2.0 * t - t * t / (t + 1.0))
+        }
+        return h * (t + t / (t + 1.0))
+    }
+    return 2.0 * h * expo2(ax)
+}
+
+/// The hyperbolic cosine of `x`.
+pub fn cosh(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    let ax = std::fabs(x)
+    if ax < 0.6931467056274414 {
+        if ax < 1.4901161193847656e-8 {
+            return 1.0
+        }
+        let t = expm1(ax)
+        return 1.0 + t * t / (2.0 * (1.0 + t))
+    }
+    if ax < 709.7822265625 {
+        let t = exp(ax)
+        return 0.5 * (t + 1.0 / t)
+    }
+    return expo2(ax)
+}
+
+/// The hyperbolic tangent of `x`.
+pub fn tanh(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    let ax = std::fabs(x)
+    var t = ax
+    if ax >= 0.5493063926696777 {
+        if ax >= 20.000015258789062 {
+            t = 1.0
+        } else {
+            t = expm1(2.0 * ax)
+            t = 1.0 - 2.0 / (t + 2.0)
+        }
+    } else if ax >= 0.2554128170013428 {
+        t = expm1(2.0 * ax)
+        t = t / (t + 2.0)
+    } else if ax >= 2.2250738585072014e-308 {
+        t = expm1(-2.0 * ax)
+        t = -t / (t + 2.0)
+    }
+    if sign_bit(x) {
+        return -t
+    }
+    return t
+}
+
+/// The inverse hyperbolic sine of `x`.
+pub fn asinh(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    let ax = std::fabs(x)
+    var v = ax
+    if ax >= 67108864.0 {
+        v = ln(ax) + 0.6931471805599453
+    } else if ax >= 2.0 {
+        v = ln(2.0 * ax + 1.0 / (std::sqrt(ax * ax + 1.0) + ax))
+    } else if ax >= 1.4901161193847656e-8 {
+        v = ln1p(ax + ax * ax / (std::sqrt(ax * ax + 1.0) + 1.0))
+    }
+    if sign_bit(x) {
+        return -v
+    }
+    return v
+}
+
+/// The inverse hyperbolic cosine of `x`. NaN for `x < 1`.
+pub fn acosh(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    if x < 1.0 {
+        return nan()
+    }
+    if x < 2.0 {
+        let d = x - 1.0
+        return ln1p(d + std::sqrt(d * d + 2.0 * d))
+    }
+    if x < 67108864.0 {
+        return ln(2.0 * x - 1.0 / (x + std::sqrt(x * x - 1.0)))
+    }
+    return ln(x) + 0.6931471805599453
+}
+
+/// The inverse hyperbolic tangent of `x`. NaN for `|x| > 1`, an infinity for +-1.
+pub fn atanh(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    let ax = std::fabs(x)
+    if ax > 1.0 {
+        return nan()
+    }
+    var y = ax
+    if ax < 0.5 {
+        if ax >= 2.3283064365386963e-10 {
+            y = 0.5 * ln1p(2.0 * ax + 2.0 * ax * ax / (1.0 - ax))
+        }
+    } else {
+        y = 0.5 * ln1p(2.0 * (ax / (1.0 - ax)))
+    }
+    if sign_bit(x) {
+        return -y
+    }
+    return y
+}
+
+// ---------------------------------------------------------------------------
+// Special functions (fdlibm s_erf.c, e_lgamma_r.c; musl tgamma.c)
+// ---------------------------------------------------------------------------
+
+/// The result of `lgamma_r`: `value` is ln|gamma(x)| and `sign` is the sign of gamma(x), 1 or -1.
+pub struct LGamma {
+    value: f64,
+    sign: i32,
+}
+
+// erfc(x) for 0.84375 <= |x| < 1.25
+fn erfc1(ax: f64) -> f64 {
+    let s = ax - 1.0
+    let p = -0.0023621185607526594 + s * (0.41485611868374833 + s * (-0.3722078760357013 + s * (0.31834661990116175 + s * (-0.11089469428239668 + s * (0.035478304325618236 + s * -0.002166375594868791)))))
+    let q = 1.0 + s * (0.10642088040084423 + s * (0.540397917702171 + s * (0.07182865441419627 + s * (0.12617121980876164 + s * (0.01363708391202905 + s * 0.011984499846799107)))))
+    return 1.0 - 0.8450629115104675 - p / q
+}
+
+// erfc(x) for 0.84375 <= x < 28, x positive
+fn erfc2(ax: f64) -> f64 {
+    if ax < 1.25 {
+        return erfc1(ax)
+    }
+    let s = 1.0 / (ax * ax)
+    var r = 0.0
+    var bs = 0.0
+    if ax < 2.8571414947509766 {
+        // |x| < 1/0.35
+        r = -0.009864944034847148 + s * (-0.6938585727071818 + s * (-10.558626225323291 + s * (-62.375332450326006 + s * (-162.39666946257347 + s * (-184.60509290671104 + s * (-81.2874355063066 + s * -9.814329344169145))))))
+        bs = 1.0 + s * (19.651271667439257 + s * (137.65775414351904 + s * (434.56587747522923 + s * (645.3872717332679 + s * (429.00814002756783 + s * (108.63500554177944 + s * (6.570249770319282 + s * -0.0604244152148581)))))))
+    } else {
+        r = -0.0098649429247001 + s * (-0.799283237680523 + s * (-17.757954917754752 + s * (-160.63638485582192 + s * (-637.5664433683896 + s * (-1025.0951316110772 + s * -483.5191916086514)))))
+        bs = 1.0 + s * (30.33806074348246 + s * (325.7925129965739 + s * (1536.729586084437 + s * (3199.8582195085955 + s * (2553.0504064331644 + s * (474.52854120695537 + s * -22.44095244658582))))))
+    }
+    let z = split(ax)
+    return exp(0.0 - z * z - 0.5625) * exp((z - ax) * (z + ax) + r / bs) / ax
+}
+
+/// The error function, 2/sqrt(pi) times the integral of exp(-t^2) from 0 to `x`.
+pub fn erf(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    let ax = std::fabs(x)
+    if ax < 0.84375 {
+        if ax < 3.725290298461914e-9 {
+            return 0.125 * (8.0 * x + 1.0270333367641007 * x)
+        }
+        let z = x * x
+        let r = 0.12837916709551256 + z * (-0.3250421072470015 + z * (-0.02848174957559851 + z * (-0.005770270296489442 + z * -2.3763016656650163e-5)))
+        let s = 1.0 + z * (0.39791722395915535 + z * (0.0650222499887673 + z * (0.005081306281875766 + z * (0.00013249473800432164 + z * -3.960228278775368e-6))))
+        return x + x * (r / s)
+    }
+    var y = 1.0
+    if ax < 6.0 {
+        y = 1.0 - erfc2(ax)
+    }
+    if x < 0.0 {
+        return -y
+    }
+    return y
+}
+
+/// The complementary error function, `1 - erf(x)`, accurate in the tail where `erf(x)` is close to 1.
+pub fn erfc(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    let ax = std::fabs(x)
+    if ax < 0.84375 {
+        if ax < 1.3877787807814457e-17 {
+            return 1.0 - x
+        }
+        let z = x * x
+        let r = 0.12837916709551256 + z * (-0.3250421072470015 + z * (-0.02848174957559851 + z * (-0.005770270296489442 + z * -2.3763016656650163e-5)))
+        let s = 1.0 + z * (0.39791722395915535 + z * (0.0650222499887673 + z * (0.005081306281875766 + z * (0.00013249473800432164 + z * -3.960228278775368e-6))))
+        let y = r / s
+        if x < 0.25 {
+            return 1.0 - (x + x * y)
+        }
+        return 0.5 - (x - 0.5 + x * y)
+    }
+    if ax < 28.0 {
+        if x < 0.0 {
+            return 2.0 - erfc2(ax)
+        }
+        return erfc2(ax)
+    }
+    if x < 0.0 {
+        return 2.0
+    }
+    return 0.0
+}
+
+// sin(pi x) for x >= 0, exact at the integers and half-integers.
+fn sin_pi(x0: f64) -> f64 {
+    var x = 2.0 * (x0 * 0.5 - std::floor(x0 * 0.5))
+    var n = (x * 4.0) as i32
+    n = (n + 1) / 2
+    x = x - (n as f64) * 0.5
+    x = x * 3.141592653589793
+    if n == 1 {
+        return k_cos(x, 0.0)
+    }
+    if n == 2 {
+        return k_sin(-x, 0.0, 0)
+    }
+    if n == 3 {
+        return -k_cos(x, 0.0)
+    }
+    return k_sin(x, 0.0, 0)
+}
+
+/// ln|gamma(x)| together with the sign of gamma(x). Infinite at zero and the negative integers.
+pub fn lgamma_r(x: f64) -> LGamma {
+    if x != x {
+        return LGamma { value: x, sign: 1 }
+    }
+    if x - x != 0.0 {
+        return LGamma { value: infinity(), sign: 1 }
+    }
+    let neg = sign_bit(x)
+    let ax = std::fabs(x)
+    var sg = 1
+    if ax < 8.470329472543003e-22 {
+        if neg {
+            sg = -1
+        }
+        return LGamma { value: 0.0 - ln(ax), sign: sg }
+    }
+    var nadj = 0.0
+    if neg {
+        var t = sin_pi(ax)
+        if t == 0.0 {
+            return LGamma { value: infinity(), sign: 1 }
+        }
+        if t > 0.0 {
+            sg = -1
+        } else {
+            t = -t
+        }
+        nadj = ln(3.141592653589793 / (t * ax))
+    }
+    var r = 0.0
+    if ax == 1.0 || ax == 2.0 {
+        r = 0.0
+    } else if ax < 2.0 {
+        var y = 0.0
+        var i = 0
+        if ax < 0.9000000953674316 {
+            r = 0.0 - ln(ax)
+            if ax >= 0.7315998077392578 {
+                y = 1.0 - ax
+                i = 0
+            } else if ax >= 0.23163998126983643 {
+                y = ax - (1.4616321449683622 - 1.0)
+                i = 1
+            } else {
+                y = ax
+                i = 2
+            }
+        } else {
+            if ax >= 1.7316312789916992 {
+                y = 2.0 - ax
+                i = 0
+            } else if ax >= 1.2316322326660156 {
+                y = ax - 1.4616321449683622
+                i = 1
+            } else {
+                y = ax - 1.0
+                i = 2
+            }
+        }
+        if i == 0 {
+            let z = y * y
+            let p1 = 0.07721566490153287 + z * (0.06735230105312927 + z * (0.007385550860814029 + z * (0.0011927076318336207 + z * (0.00022086279071390839 + z * 2.5214456545125733e-5))))
+            let p2v = z * (0.3224670334241136 + z * (0.020580808432516733 + z * (0.0028905138367341563 + z * (0.0005100697921535113 + z * (0.00010801156724758394 + z * 4.4864094961891516e-5)))))
+            let p = y * p1 + p2v
+            r = r + (p - 0.5 * y)
+        } else if i == 1 {
+            let z = y * y
+            let w = z * y
+            let p1 = 0.48383612272381005 + w * (-0.032788541075985965 + w * (0.006100538702462913 + w * (-0.0014034646998923284 + w * 0.00031563207090362595)))
+            let p2v = -0.1475877229945939 + w * (0.01797067508118204 + w * (-0.0036845201678113826 + w * (0.000881081882437654 + w * -0.00031275416837512086)))
+            let p3 = 0.06462494023913339 + w * (-0.010314224129834144 + w * (0.0022596478090061247 + w * (-0.0005385953053567405 + w * 0.0003355291926355191)))
+            let p = z * p1 - (-3.638676997039505e-18 - w * (p2v + y * p3))
+            r = r + (-0.12148629053584961 + p)
+        } else {
+            let p1 = y * (-0.07721566490153287 + y * (0.6328270640250934 + y * (1.4549225013723477 + y * (0.9777175279633727 + y * (0.22896372806469245 + y * 0.013381091853678766)))))
+            let p2v = 1.0 + y * (2.4559779371304113 + y * (2.128489763798934 + y * (0.7692851504566728 + y * (0.10422264559336913 + y * 0.003217092422824239))))
+            r = r + (-0.5 * y + p1 / p2v)
+        }
+    } else if ax < 8.0 {
+        let i = ax as i32
+        let y = ax - (i as f64)
+        let p = y * (-0.07721566490153287 + y * (0.21498241596060885 + y * (0.325778796408931 + y * (0.14635047265246445 + y * (0.02664227030336386 + y * (0.0018402845140733772 + y * 3.194753265841009e-5))))))
+        let q = 1.0 + y * (1.3920053346762105 + y * (0.7219355475671381 + y * (0.17193386563280308 + y * (0.01864591917156529 + y * (0.0007779424963818936 + y * 7.326684307446256e-6)))))
+        r = 0.5 * y + p / q
+        var z = 1.0
+        if i >= 7 {
+            z = z * (y + 6.0)
+        }
+        if i >= 6 {
+            z = z * (y + 5.0)
+        }
+        if i >= 5 {
+            z = z * (y + 4.0)
+        }
+        if i >= 4 {
+            z = z * (y + 3.0)
+        }
+        if i >= 3 {
+            z = z * (y + 2.0)
+            r = r + ln(z)
+        }
+    } else if ax < 2.8823037615171174e17 {
+        let t = ln(ax)
+        let z = 1.0 / ax
+        let y = z * z
+        let w = 0.4189385332046727 + z * (0.08333333333333297 + y * (-0.0027777777772877554 + y * (0.0007936505586430196 + y * (-0.00059518755745034 + y * (0.0008363399189962821 + y * -0.0016309293409657527)))))
+        r = (ax - 0.5) * (t - 1.0) + w
+    } else {
+        r = ax * (ln(ax) - 1.0)
+    }
+    if neg {
+        r = nadj - r
+    }
+    return LGamma { value: r, sign: sg }
+}
+
+/// The natural logarithm of the absolute value of the gamma function (`lgamma_r(x).value`).
+pub fn lgamma(x: f64) -> f64 {
+    let r = lgamma_r(x)
+    return r.value
+}
+
+// The Lanczos sum of musl's tgamma (g = 6.0246800407767295837, N = 12).
+fn lanczos_s(x: f64) -> f64 {
+    let snum = [
+        23531376880.41076, 42919803642.6491, 35711959237.35567,
+        17921034426.03721, 6039542586.352028, 1439720407.3117216,
+        248874557.86205417, 31426415.585400194, 2876370.6289353725,
+        186056.26539522348, 8071.672002365816, 210.82427775157936,
+        2.5066282746310002
+    ]
+    let sden = [
+        0.0, 39916800.0, 120543840.0, 150917976.0, 105258076.0, 45995730.0, 13339535.0,
+        2637558.0, 357423.0, 32670.0, 1925.0, 66.0, 1.0
+    ]
+    var num = 0.0
+    var den = 0.0
+    if x < 8.0 {
+        var i = 12
+        while i >= 0 {
+            num = num * x + snum[i]
+            den = den * x + sden[i]
+            i = i - 1
+        }
+    } else {
+        for i in 0..13 {
+            num = num / x + snum[i]
+            den = den / x + sden[i]
+        }
+    }
+    return num / den
+}
+
+// (n - 1)! for n = 1..23, each exact.
+fn small_factorial(n: i32) -> f64 {
+    var r = 1.0
+    var k = 2
+    while k < n {
+        r = r * (k as f64)
+        k = k + 1
+    }
+    return r
+}
+
+/// The gamma function. Exact for the integers 1..23 (factorials); NaN at the negative integers; +-infinity at +-0; overflows to infinity from about 171.62.
+pub fn gamma(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    if x - x != 0.0 {
+        if x > 0.0 {
+            return x
+        }
+        return nan()
+    }
+    let ax = std::fabs(x)
+    if ax < 5.551115123125783e-17 {
+        return 1.0 / x
+    }
+    if x == std::floor(x) {
+        if x < 0.0 {
+            return nan()
+        }
+        if x <= 23.0 {
+            return small_factorial(x as i32)
+        }
+    }
+    if ax >= 184.0 {
+        if x < 0.0 {
+            if std::floor(x) * 0.5 == std::floor(x * 0.5) {
+                return 0.0
+            }
+            return -0.0
+        }
+        return infinity()
+    }
+    let gmhalf = 5.52468004077673
+    var y = ax + gmhalf
+    var dy = 0.0
+    if ax > gmhalf {
+        dy = y - ax
+        dy = dy - gmhalf
+    } else {
+        dy = y - gmhalf
+        dy = dy - ax
+    }
+    var z = ax - 0.5
+    var r = lanczos_s(ax) * exp(0.0 - y)
+    if x < 0.0 {
+        r = -3.141592653589793 / (sin_pi(ax) * ax * r)
+        dy = -dy
+        z = -z
+    }
+    r = r + dy * (gmhalf + 0.5) * r / y
+    z = pow(y, 0.5 * z)
+    return r * z * z
+}
+
+/// n! as an `f64`: exact up to 22!, rounded above, infinite from 171!. NaN for a negative `n`.
+pub fn factorial(n: i32) -> f64 {
+    if n < 0 {
+        return nan()
+    }
+    if n > 170 {
+        return infinity()
+    }
+    return gamma((n as f64) + 1.0)
+}
+
+// The Stirling correction c(x) = lgamma(x) - ((x - 1/2) ln x - x + ln(2 pi)/2)
+// for x >= 10, to below 1e-18 (eight terms of the asymptotic series).
+fn stirling_corr(x: f64) -> f64 {
+    let ix = 1.0 / x
+    let i2 = ix * ix
+    return ix * (0.08333333333333333 + i2 * (-0.002777777777777778 + i2 * (0.0007936507936507937 + i2 * (-0.0005952380952380953 + i2 * (0.0008417508417508417 + i2 * (-0.0019175269175269176 + i2 * (0.00641025641025641 + i2 * -0.029550653594771242)))))))
+}
+
+// ln(1 + d) - d, without the cancellation of the two terms for small d.
+fn log1pmx(d: f64) -> f64 {
+    if std::fabs(d) >= 0.5 || d != d {
+        return ln1p(d) - d
+    }
+    // the series -d^2/2 + d^3/3 - d^4/4 + ...
+    var p = d * d
+    var s = -0.5 * p
+    var k = 3
+    while k < 80 {
+        p = p * (0.0 - d)
+        let t = (0.0 - p) / (k as f64)
+        s = s + t
+        if std::fabs(t) <= std::fabs(s) * 1.0e-17 {
+            break
+        }
+        k = k + 1
+    }
+    return s
+}
+
+// ln B(a, b) for a, b > 0 without the cancellation of lgamma(a + b)
+// against lgamma(a) when a or b is large.
+fn ln_beta_pos(a: f64, b: f64) -> f64 {
+    var lo = a
+    var hi = b
+    if a > b {
+        lo = b
+        hi = a
+    }
+    if hi < 10.0 {
+        return lgamma(a) + lgamma(b) - lgamma(a + b)
+    }
+    let s = a + b
+    let corr = stirling_corr(hi) - stirling_corr(s)
+    if lo < 10.0 {
+        // lgamma(hi + lo) - lgamma(hi) = lo ln hi + (s - 1/2) ln(1 + lo/hi) - lo + c(s) - c(hi)
+        let r = lo / hi
+        return lgamma(lo) - (lo * ln(hi) + (s - 0.5) * ln1p(r) - lo - corr)
+    }
+    // both large: (a - 1/2) ln(a/s) + (b - 1/2) ln(b/s) - ln(s)/2 + ln(2 pi)/2 + c(a) + c(b) - c(s)
+    return (lo - 0.5) * (0.0 - ln1p(hi / lo)) + (hi - 0.5) * (0.0 - ln1p(lo / hi)) - 0.5 * ln(s) + 0.9189385332046727 + stirling_corr(lo) + corr
+}
+
+/// The natural logarithm of |B(a, b)|, the beta function: lgamma(a) + lgamma(b) - lgamma(a + b), computed without cancellation when `a` or `b` is large (positive arguments).
+pub fn ln_beta(a: f64, b: f64) -> f64 {
+    if a > 0.0 && b > 0.0 && a - a == 0.0 && b - b == 0.0 {
+        return ln_beta_pos(a, b)
+    }
+    return lgamma(a) + lgamma(b) - lgamma(a + b)
+}
+
+/// The beta function B(a, b) = gamma(a) gamma(b) / gamma(a + b).
+pub fn beta(a: f64, b: f64) -> f64 {
+    if a != a || b != b {
+        return nan()
+    }
+    if a > 0.0 && b > 0.0 && a + b < 171.0 {
+        // No overflow is possible in this order.
+        var lo = a
+        var hi = b
+        if a > b {
+            lo = b
+            hi = a
+        }
+        return (gamma(hi) / gamma(a + b)) * gamma(lo)
+    }
+    if a > 0.0 && b > 0.0 {
+        return exp(ln_beta(a, b))
+    }
+    let la = lgamma_r(a)
+    let lb = lgamma_r(b)
+    let lab = lgamma_r(a + b)
+    let v = exp(la.value + lb.value - lab.value)
+    if la.sign * lb.sign * lab.sign < 0 {
+        return -v
+    }
+    return v
+}
+
+// x^a e^-x / gamma(a) for a > 0, x > 0, arranged so that large a and x do
+// not cancel: for a >= 10 it is sqrt(a / 2 pi) exp(-a phi(x/a) - corr(a))
+// with phi(l) = l - 1 - ln l and corr the Stirling series.
+fn gamma_prefactor(a: f64, x: f64) -> f64 {
+    if a < 10.0 {
+        return exp(a * ln(x) - x - lgamma(a))
+    }
+    // -a phi = a (ln(x/a) - (x/a - 1)) = a log1pmx(d)
+    let d = (x - a) / a
+    var lp = 0.0
+    if d > -0.5 && d < 1.0 {
+        lp = log1pmx(d)
+    } else {
+        // far from the mode: x/a in one rounding, not 1 + d
+        lp = ln(x / a) - d
+    }
+    return std::sqrt(a / 6.283185307179586) * exp(a * lp - stirling_corr(a))
+}
+
+// x^a (1 - x)^b / B(a, b) for a, b > 0 and 0 < x < 1. When both are large it
+// is sqrt(a b / (2 pi (a + b))) exp(a log1pmx(d1) + b log1pmx(d2) - corr),
+// with d1 = x/x0 - 1 and d2 = y/y0 - 1 about the mode x0 = a / (a + b), so
+// that the large terms a ln x and b ln y never have to cancel.
+fn beta_prefactor(a: f64, b: f64, x: f64) -> f64 {
+    if a < 10.0 || b < 10.0 {
+        return exp(a * ln(x) + b * ln1p(0.0 - x) - ln_beta_pos(a, b))
+    }
+    let s = a + b
+    // x s - a, exactly enough: x s as hi + lo
+    let pr = two_prod(x, s)
+    let num = (pr.hi - a) + pr.lo
+    let d1 = num / a
+    let d2 = (0.0 - num) / b
+    let corr = stirling_corr(a) + stirling_corr(b) - stirling_corr(s)
+    var l1 = 0.0
+    if d1 > -0.5 {
+        l1 = log1pmx(d1)
+    } else {
+        // x is below half the mode: x s / a in one rounding, not 1 + d1
+        l1 = ln(x * s / a) - d1
+    }
+    var l2 = 0.0
+    if d2 > -0.5 {
+        l2 = log1pmx(d2)
+    } else {
+        // here x > 1/2, so 1 - x is exact
+        l2 = ln((1.0 - x) * s / b) - d2
+    }
+    let e = a * l1 + b * l2 - corr
+    return std::sqrt(a / 6.283185307179586) * std::sqrt(b / s) * exp(e)
+}
+
+// The series for P(a, x), best for x < a + 1; without the prefactor.
+fn gamma_series(a: f64, x: f64) -> f64 {
+    var ap = a
+    var del = 1.0 / a
+    var sum = del
+    var n = 0
+    while n < 1000000 {
+        ap = ap + 1.0
+        del = del * (x / ap)
+        sum = sum + del
+        if std::fabs(del) < std::fabs(sum) * 5.551115123125783e-17 {
+            break
+        }
+        n = n + 1
+    }
+    return sum
+}
+
+// The continued fraction for Q(a, x), best for x >= a + 1 (modified Lentz).
+fn gamma_cf(a: f64, x: f64) -> f64 {
+    let tiny = 1.0e-300
+    var b = x + 1.0 - a
+    var c = 1.0 / tiny
+    var d = 1.0 / b
+    var h = d
+    var i = 1
+    while i < 1000000 {
+        let fi = i as f64
+        let an = (0.0 - fi) * (fi - a)
+        b = b + 2.0
+        d = an * d + b
+        if std::fabs(d) < tiny {
+            d = tiny
+        }
+        c = b + an / c
+        if std::fabs(c) < tiny {
+            c = tiny
+        }
+        d = 1.0 / d
+        let del = d * c
+        h = h * del
+        if std::fabs(del - 1.0) < 2.220446049250313e-16 {
+            break
+        }
+        i = i + 1
+    }
+    return h
+}
+
+/// The regularized lower incomplete gamma function P(a, x): the integral of t^(a-1) e^-t from 0 to `x`, divided by gamma(a). Needs `a > 0` and `x >= 0`, otherwise NaN.
+pub fn gamma_p(a: f64, x: f64) -> f64 {
+    if !(a > 0.0) || !(x >= 0.0) || a - a != 0.0 {
+        return nan()
+    }
+    if x == 0.0 {
+        return 0.0
+    }
+    if x - x != 0.0 {
+        return 1.0
+    }
+    let pre = gamma_prefactor(a, x)
+    if x < a + 1.0 {
+        return clamp(pre * gamma_series(a, x), 0.0, 1.0)
+    }
+    return clamp(1.0 - pre * gamma_cf(a, x), 0.0, 1.0)
+}
+
+/// The regularized upper incomplete gamma function Q(a, x) = 1 - P(a, x), computed directly so that small tails keep their precision.
+pub fn gamma_q(a: f64, x: f64) -> f64 {
+    if !(a > 0.0) || !(x >= 0.0) || a - a != 0.0 {
+        return nan()
+    }
+    if x == 0.0 {
+        return 1.0
+    }
+    if x - x != 0.0 {
+        return 0.0
+    }
+    let pre = gamma_prefactor(a, x)
+    if x < a + 1.0 {
+        return clamp(1.0 - pre * gamma_series(a, x), 0.0, 1.0)
+    }
+    return clamp(pre * gamma_cf(a, x), 0.0, 1.0)
+}
+
+// The continued fraction of the incomplete beta function (modified Lentz).
+fn beta_cf(a: f64, b: f64, x: f64) -> f64 {
+    let tiny = 1.0e-300
+    let qab = a + b
+    let qap = a + 1.0
+    let qam = a - 1.0
+    var c = 1.0
+    var d = 1.0 - qab * x / qap
+    if std::fabs(d) < tiny {
+        d = tiny
+    }
+    d = 1.0 / d
+    var h = d
+    var m = 1
+    while m < 1000000 {
+        let fm = m as f64
+        let m2 = 2.0 * fm
+        var aa = fm * (b - fm) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if std::fabs(d) < tiny {
+            d = tiny
+        }
+        c = 1.0 + aa / c
+        if std::fabs(c) < tiny {
+            c = tiny
+        }
+        d = 1.0 / d
+        h = h * d * c
+        aa = (0.0 - (a + fm)) * (qab + fm) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if std::fabs(d) < tiny {
+            d = tiny
+        }
+        c = 1.0 + aa / c
+        if std::fabs(c) < tiny {
+            c = tiny
+        }
+        d = 1.0 / d
+        let del = d * c
+        h = h * del
+        if std::fabs(del - 1.0) < 2.220446049250313e-16 {
+            break
+        }
+        m = m + 1
+    }
+    return h
+}
+
+/// The regularized incomplete beta function I_x(a, b): the integral of t^(a-1) (1-t)^(b-1) from 0 to `x`, divided by B(a, b). Needs `a > 0`, `b > 0` and `0 <= x <= 1`, otherwise NaN.
+pub fn beta_inc(a: f64, b: f64, x: f64) -> f64 {
+    if !(a > 0.0) || !(b > 0.0) || !(x >= 0.0 && x <= 1.0) || a - a != 0.0 || b - b != 0.0 {
+        return nan()
+    }
+    if x == 0.0 {
+        return 0.0
+    }
+    if x == 1.0 {
+        return 1.0
+    }
+    let bt = beta_prefactor(a, b, x)
+    if x < (a + 1.0) / (a + b + 2.0) {
+        return clamp(bt * beta_cf(a, b, x) / a, 0.0, 1.0)
+    }
+    return clamp(1.0 - bt * beta_cf(b, a, 1.0 - x) / b, 0.0, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// Distributions
+// ---------------------------------------------------------------------------
+
+/// The density of the standard normal distribution at `x`, exp(-x^2/2) / sqrt(2 pi). The square is carried to double precision, so the result stays within a few ulp in the tails.
+pub fn normal_pdf(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    let ax = std::fabs(x)
+    if ax > 40.0 {
+        return 0.0
+    }
+    let sq = two_prod(ax, ax)
+    let e = exp(-0.5 * sq.hi)
+    return (e - e * (0.5 * sq.lo)) * 0.3989422804014327
+}
+
+/// The cumulative distribution function of the standard normal distribution: the probability of a value at most `x`. For a mean and a standard deviation, pass `(x - mean) / sd`. Computed as erfc(-x / sqrt 2) / 2 with the rounding of `x / sqrt 2` corrected, so the lower tail keeps its relative accuracy down to the underflow near -38.5.
+pub fn normal_cdf(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    if x < -40.0 {
+        return 0.0
+    }
+    if x > 40.0 {
+        return 1.0
+    }
+    // z = -x / sqrt 2 as zh + zl
+    let pr = two_prod(x, 0.7071067811865476)
+    let zh = 0.0 - pr.hi
+    let zl = 0.0 - (pr.lo + x * -4.833646656726457e-17)
+    let e = erfc(zh)
+    if zh < 0.5 {
+        return 0.5 * e
+    }
+    // erfc(zh + zl) = erfc(zh) - 2/sqrt(pi) exp(-zh^2) zl, to first order
+    return 0.5 * (e - 1.1283791670955126 * exp(0.0 - zh * zh) * zl)
+}
+
+/// The inverse of `normal_cdf` (the quantile function, probit): the `x` with `normal_cdf(x) == p`. Wichura's algorithm AS 241 (PPND16), relative error about 1e-16. `p = 0` gives negative infinity, `p = 1` infinity, anything outside 0..1 NaN.
+pub fn normal_inv_cdf(p: f64) -> f64 {
+    if !(p >= 0.0 && p <= 1.0) {
+        return nan()
+    }
+    if p == 0.0 {
+        return -infinity()
+    }
+    if p == 1.0 {
+        return infinity()
+    }
+    let q = p - 0.5
+    if std::fabs(q) <= 0.425 {
+        let r = 0.180625 - q * q
+        let num = (((((((2509.0809287301227 * r + 33430.57558358813) * r + 67265.7709270087) * r + 45921.95393154987) * r + 13731.69376550946) * r + 1971.5909503065513) * r + 133.14166789178438) * r + 3.3871328727963665) * q
+        let den = ((((((5226.495278852854 * r + 28729.085735721943) * r + 39307.89580009271) * r + 21213.794301586597) * r + 5394.196021424751) * r + 687.1870074920579) * r + 42.31333070160091) * r + 1.0
+        return num / den
+    }
+    var r = p
+    if q > 0.0 {
+        r = 1.0 - p
+    }
+    r = std::sqrt(0.0 - ln(r))
+    var num = 0.0
+    var den = 0.0
+    if r <= 5.0 {
+        r = r - 1.6
+        num = ((((((0.0007745450142783414 * r + 0.022723844989269184) * r + 0.2417807251774506) * r + 1.2704582524523684) * r + 3.6478483247632045) * r + 5.769497221460691) * r + 4.630337846156546) * r + 1.4234371107496835
+        den = ((((((1.0507500716444169e-9 * r + 0.0005475938084995345) * r + 0.015198666563616457) * r + 0.14810397642748008) * r + 0.6897673349851) * r + 1.6763848301838038) * r + 2.053191626637759) * r + 1.0
+    } else {
+        r = r - 5.0
+        num = ((((((2.0103343992922881e-7 * r + 2.7115555687434876e-5) * r + 0.0012426609473880784) * r + 0.026532189526576124) * r + 0.29656057182850487) * r + 1.7848265399172913) * r + 5.463784911164114) * r + 6.657904643501103
+        den = ((((((2.0442631033899397e-15 * r + 1.421511758316446e-7) * r + 1.8463183175100548e-5) * r + 0.0007868691311456133) * r + 0.014875361290850615) * r + 0.1369298809227358) * r + 0.599832206555888) * r + 1.0
+    }
+    if q < 0.0 {
+        return 0.0 - num / den
+    }
+    return num / den
+}
+
+// P(|T| >= |t|) for finite t and df > 0: 1 - I_x(1/2, df/2) with x = t^2 / (df + t^2)
+// while that is not small, else the tail I_y(df/2, 1/2), y = df / (df + t^2),
+// directly, so that small p-values keep their relative accuracy.
+fn t_two_tailed(t: f64, df: f64) -> f64 {
+    let t2 = t * t
+    if t2 - t2 != 0.0 {
+        return 0.0
+    }
+    let c = beta_inc(0.5, 0.5 * df, t2 / (df + t2))
+    if c <= 0.875 {
+        return 1.0 - c
+    }
+    return beta_inc(0.5 * df, 0.5, df / (df + t2))
+}
+
+/// The cumulative distribution function of Student's t distribution with `df` degrees of freedom (any positive real). Both tails keep their relative accuracy. NaN unless `df > 0`.
+pub fn student_t_cdf(t: f64, df: f64) -> f64 {
+    if t != t || !(df > 0.0) || df - df != 0.0 {
+        return nan()
+    }
+    if t - t != 0.0 {
+        if t > 0.0 {
+            return 1.0
+        }
+        return 0.0
+    }
+    let p = 0.5 * t_two_tailed(t, df)
+    if t < 0.0 {
+        return p
+    }
+    return 1.0 - p
+}
+
+/// The two-sided p-value of a t statistic: the probability that |T| is at least `|t|` under Student's t distribution with `df` degrees of freedom.
+pub fn student_t_two_tailed(t: f64, df: f64) -> f64 {
+    if t != t || !(df > 0.0) || df - df != 0.0 {
+        return nan()
+    }
+    if t - t != 0.0 {
+        return 0.0
+    }
+    return t_two_tailed(t, df)
+}
+
+/// The cumulative distribution function of the chi-squared distribution with `df` degrees of freedom: P(df/2, x/2). NaN unless `df > 0`.
+pub fn chi_squared_cdf(x: f64, df: f64) -> f64 {
+    if x != x || !(df > 0.0) {
+        return nan()
+    }
+    if x <= 0.0 {
+        return 0.0
+    }
+    return gamma_p(0.5 * df, 0.5 * x)
+}
+
+/// The upper tail of the chi-squared distribution, `1 - chi_squared_cdf(x, df)`, computed directly: the p-value of a chi-squared statistic.
+pub fn chi_squared_sf(x: f64, df: f64) -> f64 {
+    if x != x || !(df > 0.0) {
+        return nan()
+    }
+    if x <= 0.0 {
+        return 1.0
+    }
+    return gamma_q(0.5 * df, 0.5 * x)
+}
+
+// ---------------------------------------------------------------------------
+// Statistics over slices
+// ---------------------------------------------------------------------------
+
+/// A streaming accumulator of count, mean, variance, minimum and maximum (Welford's algorithm), for data that arrive one value at a time or in parts. Start with `running_new`, add with `running_add`, combine two with `running_merge`, read with `running_mean` and the like. The fields are the state: `count` values seen, their `mean`, `m2` (the sum of squared deviations from the mean), `min` and `max`.
+pub struct Running {
+    count: i64,
+    mean: f64,
+    m2: f64,
+    min: f64,
+    max: f64,
+}
+
+/// The result of `linear_regression`: the least-squares line `y = intercept + slope * x`, and `r_squared`, the fraction of the variance of `y` that the line explains (1 for a perfect fit, also when `y` is constant).
+pub struct LinearFit {
+    slope: f64,
+    intercept: f64,
+    r_squared: f64,
+}
+
+/// The result of `histogram`: `counts[k]` is the number of values in bin `k`, which covers `[lo + k w, lo + (k + 1) w)` with `w = (hi - lo) / bins` (the last bin includes `hi`). Values below `lo`, above `hi`, and NaN are counted in `below`, `above` and `nan`.
+pub struct Histogram {
+    lo: f64,
+    hi: f64,
+    counts: [i64],
+    below: i64,
+    above: i64,
+    nan: i64,
+}
+
+/// The result of `summary`: the count, the mean, the sample standard deviation (NaN for a single value), and the five-number summary with type 7 quartiles.
+pub struct Summary {
+    count: i64,
+    mean: f64,
+    stddev: f64,
+    min: f64,
+    q1: f64,
+    median: f64,
+    q3: f64,
+    max: f64,
+}
+
+// A Neumaier (improved Kahan) compensated sum in progress.
+struct Acc {
+    s: f64,
+    c: f64,
+}
+
+fn acc_add(a: &mut Acc, x: f64) {
+    let t = a.s + x
+    if std::fabs(a.s) >= std::fabs(x) {
+        a.c = a.c + ((a.s - t) + x)
+    } else {
+        a.c = a.c + ((x - t) + a.s)
+    }
+    a.s = t
+}
+
+fn acc_value(a: &Acc) -> f64 {
+    if a.s - a.s != 0.0 {
+        // an infinity or NaN: the correction would only turn it into NaN
+        return a.s
+    }
+    return a.s + a.c
+}
+
+/// The sum of `xs`, with Neumaier's compensated summation: the error is about one rounding of the result, whatever the length and order of the data (a plain loop can lose every digit, as in `1e16 + 1 - 1e16`). An infinity or NaN among the values gives the sum a plain loop would. 0 for an empty slice.
+pub fn sum(xs: &[f64]) -> f64 {
+    var a = Acc { s: 0.0, c: 0.0 }
+    for x in xs {
+        acc_add(&mut a, x)
+    }
+    return acc_value(&a)
+}
+
+/// The arithmetic mean of `xs`, from the compensated sum; finite whenever the values are, even when their sum would overflow. `Err(Empty)` for an empty slice.
+pub fn mean(xs: &[f64]) -> Result<f64, MathError> {
+    let n = len(xs)
+    if n == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    let s = sum(xs)
+    if s - s == 0.0 {
+        return Result::Ok(s / (n as f64))
+    }
+    if s != s {
+        return Result::Ok(s)
+    }
+    // The sum overflowed or there is an infinity: sum scaled values.
+    var a = Acc { s: 0.0, c: 0.0 }
+    for x in xs {
+        acc_add(&mut a, x * 2.3283064365386963e-10)
+    }
+    let t = acc_value(&a)
+    return Result::Ok((t / (n as f64)) * 4294967296.0)
+}
+
+// The scale for deviations from m: 1, or 2^-600 when the largest deviation
+// is so large that its square would overflow (NaN if a deviation is NaN).
+fn dev_scale(xs: &[f64], m: f64) -> f64 {
+    var big = 0.0
+    for x in xs {
+        let d = std::fabs(x - m)
+        if d > big || d != d {
+            big = d
+        }
+    }
+    if big != big {
+        return big
+    }
+    if big > 3.273390607896142e150 {
+        return 2.409919865102884e-181
+    }
+    return 1.0
+}
+
+// The sum of squared deviations from m, each deviation multiplied by k first
+// (Bjorck's corrected two-pass form).
+fn sum_sq_dev_k(xs: &[f64], m: f64, k: f64) -> f64 {
+    var sq = Acc { s: 0.0, c: 0.0 }
+    var lin = Acc { s: 0.0, c: 0.0 }
+    for x in xs {
+        let d = (x - m) * k
+        acc_add(&mut sq, d * d)
+        acc_add(&mut lin, d)
+    }
+    let n = len(xs) as f64
+    let l = acc_value(&lin)
+    var r = acc_value(&sq) - l * l / n
+    if r < 0.0 {
+        r = 0.0
+    }
+    return r
+}
+
+// The sample (ddof 1) or population (ddof 0) standard deviation, scaled so
+// that it is finite whenever the true value is.
+fn spread_sd(xs: &[f64], m: f64, ddof: i32) -> f64 {
+    let k = dev_scale(xs, m)
+    if k != k {
+        return k
+    }
+    let n = len(xs) - ddof
+    return std::sqrt(sum_sq_dev_k(xs, m, k) / (n as f64)) / k
+}
+
+// The same for the variance (which overflows when the true value does).
+fn spread_var(xs: &[f64], m: f64, ddof: i32) -> f64 {
+    let k = dev_scale(xs, m)
+    if k != k {
+        return k
+    }
+    let n = len(xs) - ddof
+    let v = sum_sq_dev_k(xs, m, k) / (n as f64)
+    if k != 1.0 {
+        return (v * 4.149515568880993e180) * 4.149515568880993e180
+    }
+    return v
+}
+
+/// The sample variance of `xs` (divided by n - 1), by the corrected two-pass algorithm. `Err(Empty)` for no values, `Err(TooFew)` for one.
+pub fn variance(xs: &[f64]) -> Result<f64, MathError> {
+    let n = len(xs)
+    if n == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    if n == 1 {
+        return Result::Err(MathError::TooFew)
+    }
+    let m = mean(xs)?
+    return Result::Ok(spread_var(xs, m, 1))
+}
+
+/// The population variance of `xs` (divided by n). `Err(Empty)` for no values.
+pub fn population_variance(xs: &[f64]) -> Result<f64, MathError> {
+    let m = mean(xs)?
+    return Result::Ok(spread_var(xs, m, 0))
+}
+
+/// The sample standard deviation, the square root of `variance` (finite whenever the true value is, even where the variance overflows). `Err(Empty)` or `Err(TooFew)` as there.
+pub fn stddev(xs: &[f64]) -> Result<f64, MathError> {
+    let n = len(xs)
+    if n == 1 {
+        return Result::Err(MathError::TooFew)
+    }
+    let m = mean(xs)?
+    return Result::Ok(spread_sd(xs, m, 1))
+}
+
+/// The population standard deviation, the square root of `population_variance`.
+pub fn population_stddev(xs: &[f64]) -> Result<f64, MathError> {
+    let m = mean(xs)?
+    return Result::Ok(spread_sd(xs, m, 0))
+}
+
+/// The geometric mean of `xs`, exp(mean(ln x)). `Err(Empty)` for no values, `Err(InvalidArgument)` if a value is negative or NaN; 0 if a value is 0.
+pub fn geometric_mean(xs: &[f64]) -> Result<f64, MathError> {
+    let n = len(xs)
+    if n == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    var a = Acc { s: 0.0, c: 0.0 }
+    var zero = false
+    for x in xs {
+        if !(x >= 0.0) {
+            return Result::Err(MathError::InvalidArgument)
+        }
+        if x == 0.0 {
+            zero = true
+        } else {
+            acc_add(&mut a, ln(x))
+        }
+    }
+    if zero {
+        return Result::Ok(0.0)
+    }
+    return Result::Ok(exp(acc_value(&a) / (n as f64)))
+}
+
+/// The harmonic mean of `xs`, n / sum(1/x). `Err(Empty)` for no values, `Err(InvalidArgument)` if a value is negative or NaN; 0 if a value is 0.
+pub fn harmonic_mean(xs: &[f64]) -> Result<f64, MathError> {
+    let n = len(xs)
+    if n == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    var a = Acc { s: 0.0, c: 0.0 }
+    for x in xs {
+        if !(x >= 0.0) {
+            return Result::Err(MathError::InvalidArgument)
+        }
+        if x == 0.0 {
+            return Result::Ok(0.0)
+        }
+        acc_add(&mut a, 1.0 / x)
+    }
+    return Result::Ok((n as f64) / acc_value(&a))
+}
+
+/// The smallest value of `xs`. A NaN anywhere makes the result NaN. `Err(Empty)` for no values.
+pub fn min_of(xs: &[f64]) -> Result<f64, MathError> {
+    if len(xs) == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    var m = xs[0]
+    for x in xs {
+        if x != x {
+            return Result::Ok(x)
+        }
+        if x < m {
+            m = x
+        }
+    }
+    return Result::Ok(m)
+}
+
+/// The largest value of `xs`. A NaN anywhere makes the result NaN. `Err(Empty)` for no values.
+pub fn max_of(xs: &[f64]) -> Result<f64, MathError> {
+    if len(xs) == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    var m = xs[0]
+    for x in xs {
+        if x != x {
+            return Result::Ok(x)
+        }
+        if x > m {
+            m = x
+        }
+    }
+    return Result::Ok(m)
+}
+
+/// `max_of(xs) - min_of(xs)`. `Err(Empty)` for no values.
+pub fn range(xs: &[f64]) -> Result<f64, MathError> {
+    let lo = min_of(xs)?
+    let hi = max_of(xs)?
+    return Result::Ok(hi - lo)
+}
+
+/// A sorted copy of `xs`, ascending, NaNs last (`std::sort_f64`). Sort once and use `quantile_sorted` for several quantiles of the same data.
+pub fn sorted_copy(xs: &[f64]) -> [f64] {
+    var v: [f64] = seq_new()
+    for x in xs {
+        push(v, x)
+    }
+    std::sort_f64(&mut v)
+    return v
+}
+
+/// The `q` quantile of data already sorted ascending, by linear interpolation between order statistics (Hyndman and Fan's type 7, the default of R, NumPy and Excel's PERCENTILE.INC): with h = (n - 1) q, the value at index floor(h) plus the fraction of h times the step to the next value. NaN if the data hold a NaN (sorted last). `Err(Empty)` for no values, `Err(InvalidArgument)` unless `0 <= q <= 1`. The order is not checked.
+pub fn quantile_sorted(sorted: &[f64], q: f64) -> Result<f64, MathError> {
+    let n = len(sorted)
+    if n == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    if !(q >= 0.0 && q <= 1.0) {
+        return Result::Err(MathError::InvalidArgument)
+    }
+    let last = sorted[n - 1]
+    if last != last {
+        return Result::Ok(last)
+    }
+    let h = ((n - 1) as f64) * q
+    let i = std::floor(h) as i32
+    let f = h - (i as f64)
+    let a = sorted[i]
+    if f == 0.0 || i + 1 >= n {
+        return Result::Ok(a)
+    }
+    let b = sorted[i + 1]
+    if a == b {
+        return Result::Ok(a)
+    }
+    return Result::Ok(a + f * (b - a))
+}
+
+/// The `q` quantile of `xs` (type 7, see `quantile_sorted`), from a sorted copy: O(n log n). `quantile(xs, 0.5)` is the median. `Err(Empty)` for no values, `Err(InvalidArgument)` unless `0 <= q <= 1`.
+pub fn quantile(xs: &[f64], q: f64) -> Result<f64, MathError> {
+    let v = sorted_copy(xs)
+    return quantile_sorted(&v, q)
+}
+
+/// Several quantiles of `xs` at once, sorting only once: the result has one value per element of `qs`. Errors as `quantile`.
+pub fn quantiles(xs: &[f64], qs: &[f64]) -> Result<[f64], MathError> {
+    let v = sorted_copy(xs)
+    var out: [f64] = seq_new()
+    for q in qs {
+        let r = quantile_sorted(&v, q)?
+        push(out, r)
+    }
+    return Result::Ok(out)
+}
+
+/// The median of `xs`: the middle value, or the mean of the two middle values for an even count. NaN if a value is NaN. `Err(Empty)` for no values.
+pub fn median(xs: &[f64]) -> Result<f64, MathError> {
+    let v = sorted_copy(xs)
+    let n = len(v)
+    if n == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    let last = v[n - 1]
+    if last != last {
+        return Result::Ok(last)
+    }
+    if n % 2 == 1 {
+        return Result::Ok(v[n / 2])
+    }
+    let a = v[n / 2 - 1]
+    let b = v[n / 2]
+    // halve first so that two large values cannot overflow
+    return Result::Ok(a * 0.5 + b * 0.5)
+}
+
+/// The sample covariance of two equally long slices (divided by n - 1). `Err(LengthMismatch)`, `Err(Empty)`, or `Err(TooFew)` for one pair.
+pub fn covariance(xs: &[f64], ys: &[f64]) -> Result<f64, MathError> {
+    let n = len(xs)
+    if n != len(ys) {
+        return Result::Err(MathError::LengthMismatch)
+    }
+    if n == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    if n == 1 {
+        return Result::Err(MathError::TooFew)
+    }
+    let mx = mean(xs)?
+    let my = mean(ys)?
+    return Result::Ok(sum_cross_dev(xs, ys, mx, my, 1.0, 1.0) / ((n - 1) as f64))
+}
+
+// The sum of the products of the deviations (scaled by kx and ky), with the
+// same correction for the rounding of the means as sum_sq_dev_k:
+// sum(dx dy) - sum(dx) sum(dy) / n.
+fn sum_cross_dev(xs: &[f64], ys: &[f64], mx: f64, my: f64, kx: f64, ky: f64) -> f64 {
+    var xy = Acc { s: 0.0, c: 0.0 }
+    var sx = Acc { s: 0.0, c: 0.0 }
+    var sy = Acc { s: 0.0, c: 0.0 }
+    let n = len(xs)
+    for i in 0..n {
+        let dx = (xs[i] - mx) * kx
+        let dy = (ys[i] - my) * ky
+        acc_add(&mut xy, dx * dy)
+        acc_add(&mut sx, dx)
+        acc_add(&mut sy, dy)
+    }
+    return acc_value(&xy) - acc_value(&sx) * acc_value(&sy) / (n as f64)
+}
+
+// Sums of squares and cross products about the means, of the deviations
+// scaled by kx and ky (see dev_scale): ratios such as the correlation do not
+// depend on the scales.
+struct Moments2 {
+    mx: f64,
+    my: f64,
+    kx: f64,
+    ky: f64,
+    sxx: f64,
+    syy: f64,
+    sxy: f64,
+}
+
+fn moments2(xs: &[f64], ys: &[f64]) -> Result<Moments2, MathError> {
+    let n = len(xs)
+    if n != len(ys) {
+        return Result::Err(MathError::LengthMismatch)
+    }
+    if n == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    if n == 1 {
+        return Result::Err(MathError::TooFew)
+    }
+    let mx = mean(xs)?
+    let my = mean(ys)?
+    var kx = dev_scale(xs, mx)
+    var ky = dev_scale(ys, my)
+    if kx != kx || ky != ky {
+        let z = nan()
+        return Result::Ok(Moments2 { mx: mx, my: my, kx: 1.0, ky: 1.0, sxx: z, syy: z, sxy: z })
+    }
+    let sxy = sum_cross_dev(xs, ys, mx, my, kx, ky)
+    return Result::Ok(Moments2 { mx: mx, my: my, kx: kx, ky: ky, sxx: sum_sq_dev_k(xs, mx, kx), syy: sum_sq_dev_k(ys, my, ky), sxy: sxy })
+}
+
+/// Pearson's correlation coefficient of two equally long slices, in [-1, 1]. `Err(LengthMismatch)`, `Err(Empty)`, `Err(TooFew)` for one pair, `Err(Singular)` if either slice is constant. NaN if a value is NaN.
+pub fn correlation(xs: &[f64], ys: &[f64]) -> Result<f64, MathError> {
+    let m = moments2(xs, ys)?
+    if m.sxx != m.sxx || m.syy != m.syy || m.sxy != m.sxy {
+        return Result::Ok(nan())
+    }
+    if m.sxx == 0.0 || m.syy == 0.0 {
+        return Result::Err(MathError::Singular)
+    }
+    // one square root where the product is in range, so that identical
+    // (or exactly proportional) data give exactly 1
+    let p = m.sxx * m.syy
+    var d = 0.0
+    if p >= 9.332636185032189e-302 && p <= 1.0715086071862673e301 {
+        d = std::sqrt(p)
+    } else {
+        d = std::sqrt(m.sxx) * std::sqrt(m.syy)
+    }
+    return Result::Ok(clamp(m.sxy / d, -1.0, 1.0))
+}
+
+/// The ranks of the values of `xs`, 1 for the smallest, with tied values sharing the mean of their ranks (so `[10, 20, 20, 30]` ranks as `[1, 2.5, 2.5, 4]`). A NaN gets the rank NaN and does not count.
+pub fn ranks(xs: &[f64]) -> [f64] {
+    let n = len(xs)
+    var keys: [f64] = seq_new()
+    for x in xs {
+        push(keys, x)
+    }
+    var order = std::index_order(n)
+    std::sort_order_by_f64(&mut order, &keys, false)
+    var r: [f64] = seq_new()
+    for i in 0..n {
+        push(r, 0.0)
+    }
+    var i = 0
+    while i < n {
+        let v = keys[order[i]]
+        if v != v {
+            r[order[i]] = v
+            i = i + 1
+        } else {
+            var j = i + 1
+            while j < n && keys[order[j]] == v {
+                j = j + 1
+            }
+            // positions i..j-1 hold equal values: ranks i+1 .. j
+            let avg = ((i + 1 + j) as f64) * 0.5
+            for k in i..j {
+                r[order[k]] = avg
+            }
+            i = j
+        }
+    }
+    return r
+}
+
+/// Spearman's rank correlation: Pearson's correlation of `ranks(xs)` and `ranks(ys)`, with ties at their mean rank. Errors as `correlation`; NaN if a value is NaN.
+pub fn spearman(xs: &[f64], ys: &[f64]) -> Result<f64, MathError> {
+    if len(xs) != len(ys) {
+        return Result::Err(MathError::LengthMismatch)
+    }
+    let rx = ranks(xs)
+    let ry = ranks(ys)
+    return correlation(&rx, &ry)
+}
+
+/// The ordinary least-squares line through the points `(xs[i], ys[i])`. `Err(LengthMismatch)`, `Err(Empty)`, `Err(TooFew)` for one point, `Err(Singular)` if all the `xs` are equal. A NaN among the data gives NaN fields.
+pub fn linear_regression(xs: &[f64], ys: &[f64]) -> Result<LinearFit, MathError> {
+    let m = moments2(xs, ys)?
+    if m.sxx == 0.0 {
+        return Result::Err(MathError::Singular)
+    }
+    // sxy / sxx with the scales undone
+    let slope = (m.sxy / m.sxx) * (m.kx / m.ky)
+    let intercept = m.my - slope * m.mx
+    var r2 = 1.0
+    if m.syy != 0.0 {
+        r2 = clamp((m.sxy / m.sxx) * (m.sxy / m.syy), 0.0, 1.0)
+    }
+    if m.sxx != m.sxx || m.syy != m.syy || m.sxy != m.sxy {
+        r2 = nan()
+    }
+    return Result::Ok(LinearFit { slope: slope, intercept: intercept, r_squared: r2 })
+}
+
+/// Count the values of `xs` in `bins` equal-width bins from `lo` to `hi`; see `Histogram`. `Err(InvalidArgument)` unless `lo < hi`, both finite, and `1 <= bins <= 16777216`.
+pub fn histogram(xs: &[f64], lo: f64, hi: f64, bins: i32) -> Result<Histogram, MathError> {
+    if !(lo < hi) || lo - lo != 0.0 || hi - hi != 0.0 || bins < 1 || bins > 16777216 {
+        return Result::Err(MathError::InvalidArgument)
+    }
+    var counts: [i64] = seq_new()
+    for i in 0..bins {
+        push(counts, 0)
+    }
+    var below: i64 = 0
+    var above: i64 = 0
+    var nans: i64 = 0
+    // scale by a half when hi - lo would overflow
+    var s = 1.0
+    if (hi - lo) - (hi - lo) != 0.0 {
+        s = 0.5
+    }
+    let width = hi * s - lo * s
+    let fb = bins as f64
+    for x in xs {
+        if x != x {
+            nans = nans + 1
+        } else if x < lo {
+            below = below + 1
+        } else if x > hi {
+            above = above + 1
+        } else {
+            var k = bins - 1
+            let t = (x * s - lo * s) / width * fb
+            if t < fb {
+                k = t as i32
+            }
+            counts[k] = counts[k] + 1
+        }
+    }
+    return Result::Ok(Histogram { lo: lo, hi: hi, counts: counts, below: below, above: above, nan: nans })
+}
+
+/// The standard scores of `xs`: (x - mean) / sample standard deviation, one per value. `Err(Empty)`, `Err(TooFew)` for one value, `Err(Singular)` if all values are equal.
+pub fn z_scores(xs: &[f64]) -> Result<[f64], MathError> {
+    let m = mean(xs)?
+    let sd = stddev(xs)?
+    if sd == 0.0 {
+        return Result::Err(MathError::Singular)
+    }
+    var out: [f64] = seq_new()
+    for x in xs {
+        push(out, (x - m) / sd)
+    }
+    return Result::Ok(out)
+}
+
+/// The simple moving averages of `xs` over `window` consecutive values: `len(xs) - window + 1` results, the first being the mean of `xs[0..window]`. A running compensated sum keeps it O(n) without drift. `Err(InvalidArgument)` if `window < 1`, `Err(TooFew)` if `window > len(xs)`.
+pub fn moving_average(xs: &[f64], window: i32) -> Result<[f64], MathError> {
+    let n = len(xs)
+    if window < 1 {
+        return Result::Err(MathError::InvalidArgument)
+    }
+    if window > n {
+        return Result::Err(MathError::TooFew)
+    }
+    let w = window as f64
+    var out: [f64] = seq_new()
+    var finite = true
+    for x in xs {
+        if x - x != 0.0 {
+            finite = false
+        }
+    }
+    if !finite {
+        // An infinity or NaN cannot be subtracted back out: sum each window.
+        for i in 0..(n - window + 1) {
+            var a = Acc { s: 0.0, c: 0.0 }
+            for j in i..(i + window) {
+                acc_add(&mut a, xs[j])
+            }
+            push(out, acc_value(&a) / w)
+        }
+        return Result::Ok(out)
+    }
+    var a = Acc { s: 0.0, c: 0.0 }
+    for j in 0..window {
+        acc_add(&mut a, xs[j] * 0.5)
+    }
+    push(out, acc_value(&a) / w * 2.0)
+    for i in window..n {
+        acc_add(&mut a, xs[i] * 0.5)
+        acc_add(&mut a, 0.0 - xs[i - window] * 0.5)
+        push(out, acc_value(&a) / w * 2.0)
+    }
+    return Result::Ok(out)
+}
+
+/// The exponentially weighted moving average of `xs`: the first result is `xs[0]`, then each is `prev + alpha * (x - prev)`. An empty slice gives an empty result. `Err(InvalidArgument)` unless `0 < alpha <= 1`.
+pub fn exponential_average(xs: &[f64], alpha: f64) -> Result<[f64], MathError> {
+    if !(alpha > 0.0 && alpha <= 1.0) {
+        return Result::Err(MathError::InvalidArgument)
+    }
+    var out: [f64] = seq_new()
+    var first = true
+    var prev = 0.0
+    for x in xs {
+        if first {
+            prev = x
+            first = false
+        } else {
+            prev = prev + alpha * (x - prev)
+        }
+        push(out, prev)
+    }
+    return Result::Ok(out)
+}
+
+/// The count, mean, sample standard deviation and five-number summary of `xs` in one call (one sort). `Err(Empty)` for no values.
+pub fn summary(xs: &[f64]) -> Result<Summary, MathError> {
+    let n = len(xs)
+    let m = mean(xs)?
+    var sd = nan()
+    if n > 1 {
+        sd = spread_sd(xs, m, 1)
+    }
+    let v = sorted_copy(xs)
+    let q1 = quantile_sorted(&v, 0.25)?
+    let q2 = quantile_sorted(&v, 0.5)?
+    let q3 = quantile_sorted(&v, 0.75)?
+    var lo = v[0]
+    var hi = v[n - 1]
+    if hi != hi {
+        lo = hi
+    }
+    return Result::Ok(Summary { count: n as i64, mean: m, stddev: sd, min: lo, q1: q1, median: q2, q3: q3, max: hi })
+}
+
+/// An empty `Running` accumulator.
+pub fn running_new() -> Running {
+    return Running { count: 0, mean: 0.0, m2: 0.0, min: 0.0, max: 0.0 }
+}
+
+/// Add one value to `r`. A NaN makes every later statistic NaN.
+pub fn running_add(r: &mut Running, x: f64) {
+    let n = r.count + 1
+    r.count = n
+    if n == 1 {
+        r.mean = x
+        r.m2 = 0.0
+        r.min = x
+        r.max = x
+        return
+    }
+    let d = x - r.mean
+    r.mean = r.mean + d / (n as f64)
+    r.m2 = r.m2 + d * (x - r.mean)
+    if x != x || x < r.min {
+        r.min = x
+    }
+    if x != x || x > r.max {
+        r.max = x
+    }
+}
+
+/// Add every value of `xs` to `r`.
+pub fn running_add_all(r: &mut Running, xs: &[f64]) {
+    for x in xs {
+        running_add(r, x)
+    }
+}
+
+/// Fold `other` into `r`, so that `r` describes both sets of values (Chan, Golub and LeVeque's pairwise update): for parallel or chunked data.
+pub fn running_merge(r: &mut Running, other: &Running) {
+    if other.count == 0 {
+        return
+    }
+    if r.count == 0 {
+        r.count = other.count
+        r.mean = other.mean
+        r.m2 = other.m2
+        r.min = other.min
+        r.max = other.max
+        return
+    }
+    let na = r.count as f64
+    let nb = other.count as f64
+    let n = na + nb
+    let d = other.mean - r.mean
+    r.mean = r.mean + d * (nb / n)
+    r.m2 = r.m2 + other.m2 + d * d * (na / n) * nb
+    r.count = r.count + other.count
+    if other.min != other.min || other.min < r.min {
+        r.min = other.min
+    }
+    if other.max != other.max || other.max > r.max {
+        r.max = other.max
+    }
+}
+
+/// The mean of the values added. `Err(Empty)` before the first.
+pub fn running_mean(r: &Running) -> Result<f64, MathError> {
+    if r.count == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    return Result::Ok(r.mean)
+}
+
+/// The sample variance of the values added. `Err(Empty)` with none, `Err(TooFew)` with one.
+pub fn running_variance(r: &Running) -> Result<f64, MathError> {
+    if r.count == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    if r.count == 1 {
+        return Result::Err(MathError::TooFew)
+    }
+    return Result::Ok(r.m2 / ((r.count - 1) as f64))
+}
+
+/// The population variance of the values added. `Err(Empty)` with none.
+pub fn running_population_variance(r: &Running) -> Result<f64, MathError> {
+    if r.count == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    return Result::Ok(r.m2 / (r.count as f64))
+}
+
+/// The sample standard deviation of the values added. Errors as `running_variance`.
+pub fn running_stddev(r: &Running) -> Result<f64, MathError> {
+    let v = running_variance(r)?
+    return Result::Ok(std::sqrt(v))
+}
+
+/// The smallest value added (NaN if a NaN was). `Err(Empty)` with none.
+pub fn running_min(r: &Running) -> Result<f64, MathError> {
+    if r.count == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    return Result::Ok(r.min)
+}
+
+/// The largest value added (NaN if a NaN was). `Err(Empty)` with none.
+pub fn running_max(r: &Running) -> Result<f64, MathError> {
+    if r.count == 0 {
+        return Result::Err(MathError::Empty)
+    }
+    return Result::Ok(r.max)
+}
+
+// ---------------------------------------------------------------------------
+// Polynomials
+// ---------------------------------------------------------------------------
+
+/// The polynomial `coeffs[0] + coeffs[1] x + coeffs[2] x^2 + ...` at `x`, by Horner's rule. 0 for no coefficients.
+pub fn poly_eval(coeffs: &[f64], x: f64) -> f64 {
+    var r = 0.0
+    var i = len(coeffs) - 1
+    while i >= 0 {
+        r = r * x + coeffs[i]
+        i = i - 1
+    }
+    return r
+}
+
+/// The coefficients of the derivative of the polynomial `coeffs` (constant term first, as `poly_eval`): one fewer, and empty for a constant.
+pub fn poly_derivative(coeffs: &[f64]) -> [f64] {
+    var out: [f64] = seq_new()
+    for i in 1..len(coeffs) {
+        push(out, coeffs[i] * (i as f64))
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Dense matrices
+// ---------------------------------------------------------------------------
+
+/// A dense matrix of `rows` by `cols` values, stored row by row in `data` (element `(i, j)` at `data[i * cols + j]`). Make one with `matrix_new`, `matrix_identity` or `matrix_from`.
+pub struct Matrix {
+    rows: i32,
+    cols: i32,
+    data: [f64],
+}
+
+/// An LU factorization with partial pivoting of a square matrix, from `lu_decompose`: `P A = L U`, with `L` (unit diagonal) and `U` packed into `lu`, row `i` of `P A` being row `perm[i]` of `A`, and `sign` the determinant of `P` (1 or -1).
+pub struct Lu {
+    n: i32,
+    lu: [f64],
+    perm: [i32],
+    sign: f64,
+}
+
+fn zeros(n: i32) -> [f64] {
+    var v: [f64] = seq_new()
+    for i in 0..n {
+        push(v, 0.0)
+    }
+    return v
+}
+
+/// A `rows` by `cols` matrix of zeros. `Err(InvalidArgument)` if a dimension is negative or the matrix would have more than 2^31 - 1 elements.
+pub fn matrix_new(rows: i32, cols: i32) -> Result<Matrix, MathError> {
+    if rows < 0 || cols < 0 || (rows as i64) * (cols as i64) > 2147483647 {
+        return Result::Err(MathError::InvalidArgument)
+    }
+    return Result::Ok(Matrix { rows: rows, cols: cols, data: zeros(rows * cols) })
+}
+
+/// The `n` by `n` identity matrix. `Err(InvalidArgument)` as `matrix_new`.
+pub fn matrix_identity(n: i32) -> Result<Matrix, MathError> {
+    var m = matrix_new(n, n)?
+    for i in 0..n {
+        m.data[i * n + i] = 1.0
+    }
+    return Result::Ok(m)
+}
+
+/// A `rows` by `cols` matrix holding a copy of `values`, given row by row. `Err(LengthMismatch)` unless `len(values) == rows * cols`; `Err(InvalidArgument)` as `matrix_new`.
+pub fn matrix_from(rows: i32, cols: i32, values: &[f64]) -> Result<Matrix, MathError> {
+    if rows < 0 || cols < 0 || (rows as i64) * (cols as i64) > 2147483647 {
+        return Result::Err(MathError::InvalidArgument)
+    }
+    if len(values) != rows * cols {
+        return Result::Err(MathError::LengthMismatch)
+    }
+    var d: [f64] = seq_new()
+    for x in values {
+        push(d, x)
+    }
+    return Result::Ok(Matrix { rows: rows, cols: cols, data: d })
+}
+
+/// Element `(i, j)` of `m` (both from 0), or NaN if the position is outside the matrix.
+pub fn matrix_get(m: &Matrix, i: i32, j: i32) -> f64 {
+    if i < 0 || j < 0 || i >= m.rows || j >= m.cols {
+        return nan()
+    }
+    return m.data[i * m.cols + j]
+}
+
+/// Set element `(i, j)` of `m` to `v`; false (and no change) if the position is outside the matrix.
+pub fn matrix_set(m: &mut Matrix, i: i32, j: i32, v: f64) -> bool {
+    if i < 0 || j < 0 || i >= m.rows || j >= m.cols {
+        return false
+    }
+    let k = i * m.cols + j
+    m.data[k] = v
+    return true
+}
+
+/// The transpose of `m`.
+pub fn matrix_transpose(m: &Matrix) -> Matrix {
+    var d: [f64] = seq_new()
+    for j in 0..m.cols {
+        for i in 0..m.rows {
+            push(d, m.data[i * m.cols + j])
+        }
+    }
+    return Matrix { rows: m.cols, cols: m.rows, data: d }
+}
+
+/// The product `a b`. `Err(LengthMismatch)` unless `a.cols == b.rows`.
+pub fn matrix_mul(a: &Matrix, b: &Matrix) -> Result<Matrix, MathError> {
+    if a.cols != b.rows {
+        return Result::Err(MathError::LengthMismatch)
+    }
+    var c = zeros(a.rows * b.cols)
+    let n = b.cols
+    for i in 0..a.rows {
+        for k in 0..a.cols {
+            let aik = a.data[i * a.cols + k]
+            for j in 0..n {
+                c[i * n + j] = c[i * n + j] + aik * b.data[k * n + j]
+            }
+        }
+    }
+    return Result::Ok(Matrix { rows: a.rows, cols: n, data: c })
+}
+
+/// The product of `a` and the column vector `x`. `Err(LengthMismatch)` unless `len(x) == a.cols`.
+pub fn matrix_mul_vec(a: &Matrix, x: &[f64]) -> Result<[f64], MathError> {
+    if len(x) != a.cols {
+        return Result::Err(MathError::LengthMismatch)
+    }
+    var out: [f64] = seq_new()
+    for i in 0..a.rows {
+        var s = 0.0
+        for j in 0..a.cols {
+            s = s + a.data[i * a.cols + j] * x[j]
+        }
+        push(out, s)
+    }
+    return Result::Ok(out)
+}
+
+fn all_finite(v: &[f64]) -> bool {
+    for x in v {
+        if x - x != 0.0 {
+            return false
+        }
+    }
+    return true
+}
+
+/// Factor the square matrix `a` as `P A = L U` by Gaussian elimination with partial pivoting. `Err(InvalidArgument)` if `a` is not square, `Err(NotFinite)` if it holds a NaN or an infinity, `Err(Singular)` if a pivot is no larger than n * 2^-52 times the largest element (singular to working precision).
+pub fn lu_decompose(a: &Matrix) -> Result<Lu, MathError> {
+    if a.rows != a.cols {
+        return Result::Err(MathError::InvalidArgument)
+    }
+    if !all_finite(&a.data) {
+        return Result::Err(MathError::NotFinite)
+    }
+    let n = a.rows
+    var lu: [f64] = seq_new()
+    var big = 0.0
+    for x in &a.data {
+        push(lu, *x)
+        if std::fabs(*x) > big {
+            big = std::fabs(*x)
+        }
+    }
+    let tiny = big * (n as f64) * 2.220446049250313e-16
+    var perm = std::index_order(n)
+    var sign = 1.0
+    for k in 0..n {
+        // the pivot: the largest element in column k at or below row k
+        var p = k
+        var pv = std::fabs(lu[k * n + k])
+        for i in (k + 1)..n {
+            let v = std::fabs(lu[i * n + k])
+            if v > pv {
+                p = i
+                pv = v
+            }
+        }
+        if pv <= tiny || pv == 0.0 {
+            return Result::Err(MathError::Singular)
+        }
+        if p != k {
+            for j in 0..n {
+                swap(lu, k * n + j, p * n + j)
+            }
+            swap(perm, k, p)
+            sign = 0.0 - sign
+        }
+        let d = lu[k * n + k]
+        for i in (k + 1)..n {
+            let f = lu[i * n + k] / d
+            lu[i * n + k] = f
+            if f != 0.0 {
+                for j in (k + 1)..n {
+                    lu[i * n + j] = lu[i * n + j] - f * lu[k * n + j]
+                }
+            }
+        }
+    }
+    return Result::Ok(Lu { n: n, lu: lu, perm: perm, sign: sign })
+}
+
+/// Solve `A x = b` with the factorization of `A` from `lu_decompose`. `Err(LengthMismatch)` unless `len(b)` is the order of `A`.
+pub fn lu_solve(f: &Lu, b: &[f64]) -> Result<[f64], MathError> {
+    let n = f.n
+    if len(b) != n {
+        return Result::Err(MathError::LengthMismatch)
+    }
+    var x: [f64] = seq_new()
+    for i in 0..n {
+        push(x, b[f.perm[i]])
+    }
+    // forward: L y = P b
+    for i in 0..n {
+        var s = x[i]
+        for j in 0..i {
+            s = s - f.lu[i * n + j] * x[j]
+        }
+        x[i] = s
+    }
+    // back: U x = y
+    var i = n - 1
+    while i >= 0 {
+        var s = x[i]
+        for j in (i + 1)..n {
+            s = s - f.lu[i * n + j] * x[j]
+        }
+        x[i] = s / f.lu[i * n + i]
+        i = i - 1
+    }
+    return Result::Ok(x)
+}
+
+/// The determinant of `f`'s matrix: the product of the pivots, with the sign of the permutation.
+pub fn lu_determinant(f: &Lu) -> f64 {
+    var d = f.sign
+    for i in 0..f.n {
+        d = d * f.lu[i * f.n + i]
+    }
+    return d
+}
+
+/// Solve the square system `A x = b` (LU with partial pivoting). Errors as `lu_decompose` and `lu_solve`.
+pub fn solve(a: &Matrix, b: &[f64]) -> Result<[f64], MathError> {
+    if len(b) != a.rows {
+        return Result::Err(MathError::LengthMismatch)
+    }
+    let f = lu_decompose(a)?
+    return lu_solve(&f, b)
+}
+
+/// The determinant of the square matrix `a`, by elimination with partial pivoting; exactly 0 when elimination meets a zero column, and 1 for a 0 by 0 matrix. `Err(InvalidArgument)` if `a` is not square, `Err(NotFinite)` if it holds a NaN or an infinity.
+pub fn determinant(a: &Matrix) -> Result<f64, MathError> {
+    if a.rows != a.cols {
+        return Result::Err(MathError::InvalidArgument)
+    }
+    if !all_finite(&a.data) {
+        return Result::Err(MathError::NotFinite)
+    }
+    let n = a.rows
+    var m: [f64] = seq_new()
+    for x in &a.data {
+        push(m, *x)
+    }
+    var det = 1.0
+    for k in 0..n {
+        var p = k
+        var pv = std::fabs(m[k * n + k])
+        for i in (k + 1)..n {
+            let v = std::fabs(m[i * n + k])
+            if v > pv {
+                p = i
+                pv = v
+            }
+        }
+        if pv == 0.0 {
+            return Result::Ok(0.0)
+        }
+        if p != k {
+            for j in 0..n {
+                swap(m, k * n + j, p * n + j)
+            }
+            det = 0.0 - det
+        }
+        let d = m[k * n + k]
+        det = det * d
+        for i in (k + 1)..n {
+            let f = m[i * n + k] / d
+            if f != 0.0 {
+                for j in (k + 1)..n {
+                    m[i * n + j] = m[i * n + j] - f * m[k * n + j]
+                }
+            }
+        }
+    }
+    return Result::Ok(det)
+}
+
+/// The inverse of the square matrix `a`, column by column from its LU factorization. Errors as `lu_decompose`. To solve a system, `solve` is faster and more accurate than multiplying by the inverse.
+pub fn inverse(a: &Matrix) -> Result<Matrix, MathError> {
+    let f = lu_decompose(a)?
+    let n = f.n
+    var out = zeros(n * n)
+    var e = zeros(n)
+    for j in 0..n {
+        e[j] = 1.0
+        let col = lu_solve(&f, &e)?
+        for i in 0..n {
+            out[i * n + j] = col[i]
+        }
+        e[j] = 0.0
+    }
+    return Result::Ok(Matrix { rows: n, cols: n, data: out })
+}
+
+/// The least-squares solution of the overdetermined system `A x = b`: the `x` minimizing the 2-norm of `A x - b`, by Householder QR (numerically stable, unlike the normal equations). `A` needs at least as many rows as columns. `Err(LengthMismatch)` unless `len(b) == a.rows`, `Err(InvalidArgument)` if `a.rows < a.cols`, `Err(NotFinite)` for a NaN or infinity, `Err(Singular)` if the columns are linearly dependent to working precision.
+pub fn least_squares(a: &Matrix, b: &[f64]) -> Result<[f64], MathError> {
+    let m = a.rows
+    let n = a.cols
+    if len(b) != m {
+        return Result::Err(MathError::LengthMismatch)
+    }
+    if m < n {
+        return Result::Err(MathError::InvalidArgument)
+    }
+    if !all_finite(&a.data) || !all_finite(b) {
+        return Result::Err(MathError::NotFinite)
+    }
+    var r: [f64] = seq_new()
+    var big = 0.0
+    for x in &a.data {
+        push(r, *x)
+        if std::fabs(*x) > big {
+            big = std::fabs(*x)
+        }
+    }
+    var y: [f64] = seq_new()
+    for x in b {
+        push(y, x)
+    }
+    var mm = m
+    if n > mm {
+        mm = n
+    }
+    let tiny = big * (mm as f64) * 2.220446049250313e-16
+    var v = zeros(m)
+    for k in 0..n {
+        // Householder vector for column k, rows k..m-1, scaled against overflow
+        var scale = 0.0
+        for i in k..m {
+            let t = std::fabs(r[i * n + k])
+            if t > scale {
+                scale = t
+            }
+        }
+        if scale <= tiny || scale == 0.0 {
+            return Result::Err(MathError::Singular)
+        }
+        var ss = 0.0
+        for i in k..m {
+            let t = r[i * n + k] / scale
+            v[i] = t
+            ss = ss + t * t
+        }
+        var alpha = std::sqrt(ss)
+        if v[k] > 0.0 {
+            alpha = 0.0 - alpha
+        }
+        // R[k][k] becomes alpha * scale; v = x/scale - alpha e_k
+        v[k] = v[k] - alpha
+        var vv = 0.0
+        for i in k..m {
+            vv = vv + v[i] * v[i]
+        }
+        if std::fabs(alpha) * scale <= tiny {
+            return Result::Err(MathError::Singular)
+        }
+        // apply H = I - 2 v v^T / (v^T v) to the remaining columns and to y
+        for j in (k + 1)..n {
+            var d = 0.0
+            for i in k..m {
+                d = d + v[i] * r[i * n + j]
+            }
+            let f = 2.0 * d / vv
+            for i in k..m {
+                r[i * n + j] = r[i * n + j] - f * v[i]
+            }
+        }
+        var d = 0.0
+        for i in k..m {
+            d = d + v[i] * y[i]
+        }
+        let f = 2.0 * d / vv
+        for i in k..m {
+            y[i] = y[i] - f * v[i]
+        }
+        r[k * n + k] = alpha * scale
+    }
+    // back substitution with the top n rows of R
+    var x = zeros(n)
+    var i = n - 1
+    while i >= 0 {
+        var s = y[i]
+        for j in (i + 1)..n {
+            s = s - r[i * n + j] * x[j]
+        }
+        x[i] = s / r[i * n + i]
+        i = i - 1
+    }
+    return Result::Ok(x)
+}
+
+// ---------------------------------------------------------------------------
+// 2-D and 3-D vectors
+// ---------------------------------------------------------------------------
+
+/// A 2-D vector.
+pub struct Vec2 {
+    x: f64,
+    y: f64,
+}
+
+/// A 3-D vector.
+pub struct Vec3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+/// The 2-D vector `(x, y)`.
+pub fn vec2(x: f64, y: f64) -> Vec2 {
+    return Vec2 { x: x, y: y }
+}
+
+/// `a + b`.
+pub fn vec2_add(a: Vec2, b: Vec2) -> Vec2 {
+    return Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+/// `a - b`.
+pub fn vec2_sub(a: Vec2, b: Vec2) -> Vec2 {
+    return Vec2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+/// `a` times the number `k`.
+pub fn vec2_scale(a: Vec2, k: f64) -> Vec2 {
+    return Vec2 { x: a.x * k, y: a.y * k }
+}
+
+/// The dot product `a . b`.
+pub fn vec2_dot(a: Vec2, b: Vec2) -> f64 {
+    return a.x * b.x + a.y * b.y
+}
+
+/// The 2-D cross product `a.x b.y - a.y b.x`: the z component of the 3-D cross product, positive when `b` is counterclockwise from `a`.
+pub fn vec2_cross(a: Vec2, b: Vec2) -> f64 {
+    return a.x * b.y - a.y * b.x
+}
+
+/// The length of `a`, without overflow or underflow (`hypot`).
+pub fn vec2_length(a: Vec2) -> f64 {
+    return hypot(a.x, a.y)
+}
+
+/// The distance between the points `a` and `b`.
+pub fn vec2_distance(a: Vec2, b: Vec2) -> f64 {
+    return hypot(a.x - b.x, a.y - b.y)
+}
+
+/// `a` scaled to length 1; `None` if its length is 0, infinite or NaN.
+pub fn vec2_normalize(a: Vec2) -> Option<Vec2> {
+    let l = hypot(a.x, a.y)
+    if !(l > 0.0) || l - l != 0.0 {
+        return Option::None
+    }
+    return Option::Some(Vec2 { x: a.x / l, y: a.y / l })
+}
+
+/// The direction of `a` as an angle in radians from the positive x axis, in [-pi, pi] (`atan2(a.y, a.x)`).
+pub fn vec2_angle(a: Vec2) -> f64 {
+    return atan2(a.y, a.x)
+}
+
+/// The angle between `a` and `b` in radians, in [0, pi], accurate also for nearly parallel vectors (computed with `atan2` of the cross and dot products).
+pub fn vec2_angle_between(a: Vec2, b: Vec2) -> f64 {
+    return std::fabs(atan2(vec2_cross(a, b), a.x * b.x + a.y * b.y))
+}
+
+/// `a` rotated counterclockwise by `angle` radians.
+pub fn vec2_rotate(a: Vec2, angle: f64) -> Vec2 {
+    let sc = sin_cos(angle)
+    return Vec2 { x: a.x * sc.cos - a.y * sc.sin, y: a.x * sc.sin + a.y * sc.cos }
+}
+
+/// The 3-D vector `(x, y, z)`.
+pub fn vec3(x: f64, y: f64, z: f64) -> Vec3 {
+    return Vec3 { x: x, y: y, z: z }
+}
+
+/// `a + b`.
+pub fn vec3_add(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+/// `a - b`.
+pub fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+/// `a` times the number `k`.
+pub fn vec3_scale(a: Vec3, k: f64) -> Vec3 {
+    return Vec3 { x: a.x * k, y: a.y * k, z: a.z * k }
+}
+
+/// The dot product `a . b`.
+pub fn vec3_dot(a: Vec3, b: Vec3) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// The cross product `a x b`, perpendicular to both (right-handed).
+pub fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+/// The length of `a`, without overflow or underflow in the squares.
+pub fn vec3_length(a: Vec3) -> f64 {
+    return hypot(hypot(a.x, a.y), a.z)
+}
+
+/// The distance between the points `a` and `b`.
+pub fn vec3_distance(a: Vec3, b: Vec3) -> f64 {
+    return vec3_length(vec3_sub(a, b))
+}
+
+/// `a` scaled to length 1; `None` if its length is 0, infinite or NaN.
+pub fn vec3_normalize(a: Vec3) -> Option<Vec3> {
+    let l = vec3_length(a)
+    if !(l > 0.0) || l - l != 0.0 {
+        return Option::None
+    }
+    return Option::Some(Vec3 { x: a.x / l, y: a.y / l, z: a.z / l })
+}
+
+/// The angle between `a` and `b` in radians, in [0, pi] (`atan2(|a x b|, a . b)`, accurate for nearly parallel vectors).
+pub fn vec3_angle_between(a: Vec3, b: Vec3) -> f64 {
+    return atan2(vec3_length(vec3_cross(a, b)), vec3_dot(a, b))
+}
+
+// ---------------------------------------------------------------------------
+// Root finding and integration by reverse communication
+// ---------------------------------------------------------------------------
+//
+// Cave has no closures or function pointers, so these solvers do not call
+// the function: they say where they want it evaluated, and the caller feeds
+// the value back. Every solver is used the same way:
+//
+//     var s = azurite::brent_new(lo, hi, tol, 100)
+//     while !azurite::brent_done(&s) {
+//         let x = azurite::brent_point(&s)
+//         azurite::brent_feed(&mut s, f(x))
+//     }
+//     match azurite::brent_result(&s) { ... }
+
+// Error codes kept in solver state (an enum cannot be a field).
+fn code_error(c: i32) -> MathError {
+    if c == 1 {
+        return MathError::InvalidArgument
+    }
+    if c == 2 {
+        return MathError::NoBracket
+    }
+    if c == 3 {
+        return MathError::NotFinite
+    }
+    return MathError::NotConverged
+}
+
+fn same_sign(a: f64, b: f64) -> bool {
+    return (a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0)
+}
+
+/// The state of Brent's root finder (Brent 1973, the `zeroin` algorithm: bisection safeguarding secant and inverse quadratic interpolation). Make one with `brent_new`; see the section comment for the loop.
+pub struct Brent {
+    a: f64,
+    b: f64,
+    c: f64,
+    fa: f64,
+    fb: f64,
+    fc: f64,
+    d: f64,
+    e: f64,
+    tol: f64,
+    x: f64,
+    iter: i32,
+    max_iter: i32,
+    phase: i32,
+    error: i32,
+    done: bool,
+    evals: i32,
+}
+
+/// Start Brent's method for a root of f in the interval between `a` and `b`, where f(a) and f(b) must have opposite signs (or one be zero). It stops when the root is known to within `tol` plus 4 ulp, or after `max_iter` steps. An invalid start (a non-finite bound, `tol` negative or NaN, `max_iter < 1`) makes it done at once with `Err(InvalidArgument)`.
+pub fn brent_new(a: f64, b: f64, tol: f64, max_iter: i32) -> Brent {
+    var s = Brent { a: a, b: b, c: a, fa: 0.0, fb: 0.0, fc: 0.0, d: 0.0, e: 0.0, tol: tol, x: a, iter: 0, max_iter: max_iter, phase: 0, error: 0, done: false, evals: 0 }
+    if a - a != 0.0 || b - b != 0.0 || !(tol >= 0.0) || max_iter < 1 {
+        s.done = true
+        s.error = 1
+    }
+    return s
+}
+
+/// Whether the solver has finished (with a root or an error); stop feeding it then.
+pub fn brent_done(s: &Brent) -> bool {
+    return s.done
+}
+
+/// Where the solver wants f evaluated next.
+pub fn brent_point(s: &Brent) -> f64 {
+    return s.x
+}
+
+/// How many function values the solver has been fed.
+pub fn brent_evaluations(s: &Brent) -> i32 {
+    return s.evals
+}
+
+// One step of zeroin from the current bracket; sets the next point.
+fn brent_step(s: &mut Brent) {
+    if std::fabs(s.fc) < std::fabs(s.fb) {
+        s.a = s.b
+        s.b = s.c
+        s.c = s.a
+        s.fa = s.fb
+        s.fb = s.fc
+        s.fc = s.fa
+    }
+    let tol1 = 4.0 * 1.1102230246251565e-16 * std::fabs(s.b) + 0.5 * s.tol
+    let xm = 0.5 * (s.c - s.b)
+    if std::fabs(xm) <= tol1 || s.fb == 0.0 {
+        s.done = true
+        return
+    }
+    if s.iter >= s.max_iter {
+        s.done = true
+        s.error = 4
+        return
+    }
+    s.iter = s.iter + 1
+    if std::fabs(s.e) >= tol1 && std::fabs(s.fa) > std::fabs(s.fb) {
+        let sv = s.fb / s.fa
+        var p = 0.0
+        var q = 0.0
+        if s.a == s.c {
+            p = 2.0 * xm * sv
+            q = 1.0 - sv
+        } else {
+            let qa = s.fa / s.fc
+            let r = s.fb / s.fc
+            p = sv * (2.0 * xm * qa * (qa - r) - (s.b - s.a) * (r - 1.0))
+            q = (qa - 1.0) * (r - 1.0) * (sv - 1.0)
+        }
+        if p > 0.0 {
+            q = 0.0 - q
+        } else {
+            p = 0.0 - p
+        }
+        let lim = std::fmin(3.0 * xm * q - std::fabs(tol1 * q), std::fabs(s.e * q))
+        if 2.0 * p < lim {
+            s.e = s.d
+            s.d = p / q
+        } else {
+            s.d = xm
+            s.e = xm
+        }
+    } else {
+        s.d = xm
+        s.e = xm
+    }
+    s.a = s.b
+    s.fa = s.fb
+    if std::fabs(s.d) > tol1 {
+        s.b = s.b + s.d
+    } else if xm > 0.0 {
+        s.b = s.b + tol1
+    } else {
+        s.b = s.b - tol1
+    }
+    s.x = s.b
+}
+
+/// Give the solver f at `brent_point(s)`. Ignored once the solver is done. A NaN or infinite value ends it with `Err(NotFinite)`.
+pub fn brent_feed(s: &mut Brent, fx: f64) {
+    if s.done {
+        return
+    }
+    s.evals = s.evals + 1
+    if fx - fx != 0.0 {
+        s.done = true
+        s.error = 3
+        return
+    }
+    if s.phase == 0 {
+        s.fa = fx
+        if fx == 0.0 {
+            s.b = s.a
+            s.fb = 0.0
+            s.done = true
+            return
+        }
+        s.phase = 1
+        s.x = s.b
+        return
+    }
+    if s.phase == 1 {
+        s.fb = fx
+        if fx == 0.0 {
+            s.done = true
+            return
+        }
+        if same_sign(s.fa, s.fb) {
+            s.done = true
+            s.error = 2
+            return
+        }
+        s.c = s.a
+        s.fc = s.fa
+        s.d = s.b - s.a
+        s.e = s.d
+        s.phase = 2
+        brent_step(s)
+        return
+    }
+    s.fb = fx
+    if same_sign(s.fb, s.fc) {
+        s.c = s.a
+        s.fc = s.fa
+        s.d = s.b - s.a
+        s.e = s.d
+    }
+    brent_step(s)
+}
+
+/// The root found, or why there is none: `Err(InvalidArgument)`, `Err(NoBracket)`, `Err(NotFinite)`, or `Err(NotConverged)` (also when asked before the solver is done; `brent_point` then holds the best estimate so far).
+pub fn brent_result(s: &Brent) -> Result<f64, MathError> {
+    if !s.done || s.error != 0 {
+        return Result::Err(code_error(s.error))
+    }
+    return Result::Ok(s.b)
+}
+
+/// The state of the bisection root finder: slower than `Brent` (one bit per step) but with a guaranteed bound, halving the bracket until it is no wider than `tol` or no double lies strictly inside. Make one with `bisect_new`.
+pub struct Bisect {
+    lo: f64,
+    hi: f64,
+    flo: f64,
+    tol: f64,
+    x: f64,
+    iter: i32,
+    max_iter: i32,
+    phase: i32,
+    error: i32,
+    done: bool,
+    root: f64,
+}
+
+/// Start bisection for a root of f between `a` and `b`, where f(a) and f(b) must have opposite signs (or one be zero). The invalid starts of `brent_new` give `Err(InvalidArgument)`.
+pub fn bisect_new(a: f64, b: f64, tol: f64, max_iter: i32) -> Bisect {
+    var s = Bisect { lo: a, hi: b, flo: 0.0, tol: tol, x: a, iter: 0, max_iter: max_iter, phase: 0, error: 0, done: false, root: a }
+    if a - a != 0.0 || b - b != 0.0 || !(tol >= 0.0) || max_iter < 1 {
+        s.done = true
+        s.error = 1
+    }
+    return s
+}
+
+/// Whether bisection has finished.
+pub fn bisect_done(s: &Bisect) -> bool {
+    return s.done
+}
+
+/// Where bisection wants f evaluated next.
+pub fn bisect_point(s: &Bisect) -> f64 {
+    return s.x
+}
+
+fn bisect_next(s: &mut Bisect) {
+    let mid = s.lo * 0.5 + s.hi * 0.5
+    if std::fabs(s.hi - s.lo) <= s.tol || mid == s.lo || mid == s.hi {
+        s.root = mid
+        s.done = true
+        return
+    }
+    if s.iter >= s.max_iter {
+        s.root = mid
+        s.done = true
+        s.error = 4
+        return
+    }
+    s.iter = s.iter + 1
+    s.x = mid
+}
+
+/// Give bisection f at `bisect_point(s)`. Ignored once done; a NaN or infinite value ends it with `Err(NotFinite)`.
+pub fn bisect_feed(s: &mut Bisect, fx: f64) {
+    if s.done {
+        return
+    }
+    if fx - fx != 0.0 {
+        s.done = true
+        s.error = 3
+        return
+    }
+    if fx == 0.0 {
+        s.root = s.x
+        s.done = true
+        return
+    }
+    if s.phase == 0 {
+        s.flo = fx
+        s.phase = 1
+        s.x = s.hi
+        return
+    }
+    if s.phase == 1 {
+        if same_sign(s.flo, fx) {
+            s.done = true
+            s.error = 2
+            return
+        }
+        s.phase = 2
+        bisect_next(s)
+        return
+    }
+    if same_sign(s.flo, fx) {
+        s.lo = s.x
+        s.flo = fx
+    } else {
+        s.hi = s.x
+    }
+    bisect_next(s)
+}
+
+/// The root found (the midpoint of the final bracket), or the error as for `brent_result`.
+pub fn bisect_result(s: &Bisect) -> Result<f64, MathError> {
+    if !s.done || s.error != 0 {
+        return Result::Err(code_error(s.error))
+    }
+    return Result::Ok(s.root)
+}
+
+/// The state of adaptive Simpson integration (Lyness's method with Richardson extrapolation): an interval whose two Simpson estimates disagree by more than 15 times its share of the tolerance is halved. Make one with `integrate_new`; it asks for f at points as the root finders do.
+pub struct Integrator {
+    // pending intervals, a stack: ends, function values, the Simpson
+    // estimate over the interval, its tolerance and remaining depth
+    sa: [f64],
+    sb: [f64],
+    sfa: [f64],
+    sfm: [f64],
+    sfb: [f64],
+    sw: [f64],
+    stol: [f64],
+    sdepth: [i32],
+    // the evaluations of the top interval being collected
+    flm: f64,
+    a0: f64,
+    b0: f64,
+    fa0: f64,
+    fb0: f64,
+    tol: f64,
+    total: f64,
+    comp: f64,
+    x: f64,
+    phase: i32,
+    evals: i32,
+    max_evals: i32,
+    error: i32,
+    done: bool,
+    neg: bool,
+}
+
+/// Start integrating f from `a` to `b` (either order; finite) to an absolute error of about `tol`, with at most `max_evals` evaluations of f. With the budget spent, the remaining pieces keep their current estimates and the result is `Err(NotConverged)` (the estimate is still in `integrate_estimate`). Invalid arguments (a non-finite end, `tol` not positive, `max_evals < 5`) give `Err(InvalidArgument)`.
+pub fn integrate_new(a: f64, b: f64, tol: f64, max_evals: i32) -> Integrator {
+    var s = Integrator { sa: seq_new(), sb: seq_new(), sfa: seq_new(), sfm: seq_new(), sfb: seq_new(), sw: seq_new(), stol: seq_new(), sdepth: seq_new(), flm: 0.0, a0: a, b0: b, fa0: 0.0, fb0: 0.0, tol: tol, total: 0.0, comp: 0.0, x: a, phase: 0, evals: 0, max_evals: max_evals, error: 0, done: false, neg: false }
+    if b < a {
+        // integrate over the ordered interval and negate at the end
+        s.a0 = b
+        s.b0 = a
+        s.x = b
+        s.neg = true
+    }
+    if a - a != 0.0 || b - b != 0.0 || !(tol > 0.0) || tol - tol != 0.0 || max_evals < 5 {
+        s.done = true
+        s.error = 1
+    }
+    if a == b && !s.done {
+        s.done = true
+    }
+    return s
+}
+
+/// Whether the integration has finished.
+pub fn integrate_done(s: &Integrator) -> bool {
+    return s.done
+}
+
+/// Where the integrator wants f evaluated next.
+pub fn integrate_point(s: &Integrator) -> f64 {
+    return s.x
+}
+
+/// How many function values the integrator has been fed.
+pub fn integrate_evaluations(s: &Integrator) -> i32 {
+    return s.evals
+}
+
+fn integ_add(s: &mut Integrator, v: f64) {
+    let t = s.total + v
+    if std::fabs(s.total) >= std::fabs(v) {
+        s.comp = s.comp + ((s.total - t) + v)
+    } else {
+        s.comp = s.comp + ((v - t) + s.total)
+    }
+    s.total = t
+}
+
+fn integ_push(s: &mut Integrator, a: f64, b: f64, fa: f64, fm: f64, fb: f64, tol: f64, depth: i32) {
+    push(s.sa, a)
+    push(s.sb, b)
+    push(s.sfa, fa)
+    push(s.sfm, fm)
+    push(s.sfb, fb)
+    push(s.sw, (b - a) / 6.0 * (fa + 4.0 * fm + fb))
+    push(s.stol, tol)
+    push(s.sdepth, depth)
+}
+
+fn integ_drop(s: &mut Integrator) {
+    let a = pop(s.sa)
+    let b = pop(s.sb)
+    let c = pop(s.sfa)
+    let d = pop(s.sfm)
+    let e = pop(s.sfb)
+    let f = pop(s.sw)
+    let g = pop(s.stol)
+    let h = pop(s.sdepth)
+}
+
+// Ask for the next point, or finish when no interval is left.
+fn integ_next(s: &mut Integrator) {
+    let n = len(s.sa)
+    if n == 0 {
+        s.done = true
+        return
+    }
+    if s.evals > s.max_evals - 2 {
+        // out of budget: accept every pending estimate as it is
+        while len(s.sa) > 0 {
+            let k = len(s.sa) - 1
+            let w = s.sw[k]
+            integ_add(s, w)
+            integ_drop(s)
+        }
+        s.error = 4
+        s.done = true
+        return
+    }
+    let k = n - 1
+    let a = s.sa[k]
+    let b = s.sb[k]
+    let m = a * 0.5 + b * 0.5
+    s.x = a * 0.5 + m * 0.5
+    s.phase = 3
+}
+
+/// Give the integrator f at `integrate_point(s)`. Ignored once done; a NaN or infinite value ends it with `Err(NotFinite)`.
+pub fn integrate_feed(s: &mut Integrator, fx: f64) {
+    if s.done {
+        return
+    }
+    s.evals = s.evals + 1
+    if fx - fx != 0.0 {
+        s.done = true
+        s.error = 3
+        return
+    }
+    if s.phase == 0 {
+        s.fa0 = fx
+        s.phase = 1
+        s.x = s.b0
+        return
+    }
+    if s.phase == 1 {
+        s.fb0 = fx
+        s.phase = 2
+        s.x = s.a0 * 0.5 + s.b0 * 0.5
+        return
+    }
+    if s.phase == 2 {
+        let a = s.a0
+        let b = s.b0
+        let fa = s.fa0
+        let fb = s.fb0
+        let tol = s.tol
+        integ_push(s, a, b, fa, fx, fb, tol, 50)
+        integ_next(s)
+        return
+    }
+    if s.phase == 3 {
+        s.flm = fx
+        let k = len(s.sa) - 1
+        let a = s.sa[k]
+        let b = s.sb[k]
+        let m = a * 0.5 + b * 0.5
+        s.x = m * 0.5 + b * 0.5
+        s.phase = 4
+        return
+    }
+    // phase 4: fx is f at the right midpoint; judge the top interval
+    let k = len(s.sa) - 1
+    let a = s.sa[k]
+    let b = s.sb[k]
+    let fa = s.sfa[k]
+    let fm = s.sfm[k]
+    let fb = s.sfb[k]
+    let whole = s.sw[k]
+    let tol = s.stol[k]
+    let depth = s.sdepth[k]
+    let flm = s.flm
+    let m = a * 0.5 + b * 0.5
+    let left = (m - a) / 6.0 * (fa + 4.0 * flm + fm)
+    let right = (b - m) / 6.0 * (fm + 4.0 * fx + fb)
+    let delta = left + right - whole
+    integ_drop(s)
+    let lm = a * 0.5 + m * 0.5
+    let rm = m * 0.5 + b * 0.5
+    if depth <= 0 || std::fabs(delta) <= 15.0 * tol || lm <= a || rm >= b || m <= lm || m >= rm {
+        integ_add(s, left + right + delta / 15.0)
+    } else {
+        integ_push(s, m, b, fm, fx, fb, tol * 0.5, depth - 1)
+        integ_push(s, a, m, fa, flm, fm, tol * 0.5, depth - 1)
+    }
+    integ_next(s)
+}
+
+/// The integral, or why it failed: `Err(InvalidArgument)`, `Err(NotFinite)`, `Err(NotConverged)` (evaluation budget spent, or not done yet).
+pub fn integrate_result(s: &Integrator) -> Result<f64, MathError> {
+    if !s.done || s.error != 0 {
+        return Result::Err(code_error(s.error))
+    }
+    return Result::Ok(integrate_estimate(s))
+}
+
+/// The current estimate of the integral, also after `Err(NotConverged)`: the sum of the finished pieces and, once done, of every piece.
+pub fn integrate_estimate(s: &Integrator) -> f64 {
+    if s.neg {
+        return 0.0 - (s.total + s.comp)
+    }
+    return s.total + s.comp
+}
+

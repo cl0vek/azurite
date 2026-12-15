@@ -1,0 +1,166 @@
+// stats: descriptive statistics of the numbers in a file.
+//
+//     stats FILE
+//     stats -          (read standard input)
+//
+// The numbers are decimal (`12`, `-3.5`, `6.02e23`), separated by white
+// space, commas or semicolons; anything else is skipped and counted. The
+// report gives the count, sum, mean, standard deviation, the five-number
+// summary with type 7 quartiles, the 5th and 95th percentiles, and a
+// ten-bin histogram between the minimum and the maximum.
+//
+// Exit status: 0, 1 if the file cannot be read or holds no numbers, 2 for a
+// usage error.
+
+use std::Option
+use std::Result
+use std::append_str
+use std::append_f64
+use std::append_i64_decimal
+use azurite::MathError
+
+fn is_sep(c: u8) -> bool {
+    return c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == ',' || c == ';'
+}
+
+fn line(out: &mut bytes, label: &str, v: f64) {
+    append_str(out, label)
+    append_f64(out, v)
+    push(out, '\n')
+}
+
+fn fail(msg: &str) -> i32 {
+    var b: bytes = seq_new()
+    append_str(&mut b, "stats: ")
+    append_str(&mut b, msg)
+    push(b, '\n')
+    let w = fs::write_all(2, &b)
+    return 1
+}
+
+fn read_input(path: &bytes) -> Result<bytes, i32> {
+    if std::bytes_eq_str(path, "-") {
+        var all: bytes = seq_new()
+        var buf: bytes = seq_new()
+        for i in 0..65536 {
+            push(buf, 0)
+        }
+        while true {
+            let n = fs::read(0, &mut buf)
+            if n <= 0 {
+                break
+            }
+            std::append_byte_slice(&mut all, buf[0:(n as i32)])
+        }
+        return Result::Ok(all)
+    }
+    match fs::read_all_bytes(path) {
+        Ok(data) => { return Result::Ok(data) }
+        Err(e) => { return Result::Err(1) }
+    }
+}
+
+fn main() -> i32 {
+    if args::count() != 2 {
+        let w = fs::write_str(2, "usage: stats FILE   (- for standard input)\n")
+        return 2
+    }
+    var path: bytes = seq_new()
+    let g = args::get(1, &mut path)
+    var data: bytes = seq_new()
+    match read_input(&path) {
+        Ok(d) => { data = d }
+        Err(code) => { return fail("cannot read the file") }
+    }
+
+    // Split into tokens and parse each.
+    var xs: [f64] = seq_new()
+    var skipped: i64 = 0
+    var i = 0
+    let n = len(data)
+    while i < n {
+        while i < n && is_sep(data[i]) {
+            i = i + 1
+        }
+        let start = i
+        while i < n && !is_sep(data[i]) {
+            i = i + 1
+        }
+        if i > start {
+            match std::parse_f64(data[start:i]) {
+                Some(v) => { push(xs, v) }
+                None => { skipped = skipped + 1 }
+            }
+        }
+    }
+    if len(xs) == 0 {
+        return fail("no numbers in the input")
+    }
+
+    var out: bytes = seq_new()
+    match azurite::summary(&xs) {
+        Ok(s) => {
+            append_str(&mut out, "count     ")
+            append_i64_decimal(&mut out, s.count)
+            push(out, '\n')
+            if skipped > 0 {
+                append_str(&mut out, "skipped   ")
+                append_i64_decimal(&mut out, skipped)
+                push(out, '\n')
+            }
+            line(&mut out, "sum       ", azurite::sum(&xs))
+            line(&mut out, "mean      ", s.mean)
+            line(&mut out, "stddev    ", s.stddev)
+            line(&mut out, "min       ", s.min)
+            let qs: [f64] = azurite::sorted_copy(&xs)
+            match azurite::quantile_sorted(&qs, 0.05) {
+                Ok(v) => { line(&mut out, "p5        ", v) }
+                Err(e) => { }
+            }
+            line(&mut out, "q1        ", s.q1)
+            line(&mut out, "median    ", s.median)
+            line(&mut out, "q3        ", s.q3)
+            match azurite::quantile_sorted(&qs, 0.95) {
+                Ok(v) => { line(&mut out, "p95       ", v) }
+                Err(e) => { }
+            }
+            line(&mut out, "max       ", s.max)
+
+            // A ten-bin histogram over [min, max], bars scaled to 40 columns.
+            if s.max > s.min && azurite::is_finite(s.max) && azurite::is_finite(s.min) {
+                match azurite::histogram(&xs, s.min, s.max, 10) {
+                    Ok(h) => {
+                        var most: i64 = 1
+                        for c in &h.counts {
+                            if *c > most {
+                                most = *c
+                            }
+                        }
+                        let w = (s.max - s.min) / 10.0
+                        for k in 0..10 {
+                            let lo = s.min + w * (k as f64)
+                            append_str(&mut out, "  ")
+                            std::append_f64_fixed(&mut out, lo, 3)
+                            append_str(&mut out, "  ")
+                            let c = h.counts[k]
+                            let bar = (c * 40 + most - 1) / most
+                            for j in 0..bar {
+                                push(out, '#')
+                            }
+                            push(out, ' ')
+                            append_i64_decimal(&mut out, c)
+                            push(out, '\n')
+                        }
+                    }
+                    Err(e) => { }
+                }
+            }
+        }
+        Err(e) => {
+            let t = azurite::error_text(e)
+            return fail(&t)
+        }
+    }
+    let w = fs::write_all(1, &out)
+    return 0
+}

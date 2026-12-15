@@ -1,0 +1,13 @@
+name:azurite
+version:0.1.0
+description:f64 mathematics: Annex F elementary functions within 1-2 ulp, special functions and distributions, statistics, linear algebra, vectors, root finding and integration.
+license:MIT OR Apache-2.0
+category:utilities
+keyword:math
+keyword:float
+keyword:libm
+keyword:statistics
+keyword:special-functions
+keyword:linear-algebra
+keyword:numerics
+keyword:trigonometry
